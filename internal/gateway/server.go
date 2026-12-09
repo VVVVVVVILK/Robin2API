@@ -16,7 +16,7 @@ import (
 )
 
 // Version 为 Robin2API 当前发布版本号。
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 // Server 统一提供 OpenAI、Responses、Anthropic Messages、MCP、管理台 API 与内嵌网页端。
 type Server struct {

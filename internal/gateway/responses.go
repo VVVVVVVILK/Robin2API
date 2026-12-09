@@ -152,6 +152,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	respID := "resp_" + randHex(12)
 	msgID := "msg_" + randHex(10)
 	created := time.Now().Unix()
+	reqStart := time.Now()
 
 	if !req.Stream {
 		kw, stopKA := newNonstreamKeepalive(w)
@@ -160,6 +161,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		res, err := s.Engine.ExecuteTurn(r.Context(), turnReq)
 		if err != nil {
 			stopKA()
+			s.logWarn("Responses", "non-stream failed model=%s dur=%dms keepalive=%v err=%v", spec.ID, time.Since(reqStart).Milliseconds(), kw.Committed(), err)
 			writeTurnError(kw, err)
 			return
 		}
@@ -168,6 +170,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			kw.Header().Set("X-Robin-Prefix-Cache", res.PrefixCacheState)
 			kw.Header().Set("X-Robin-Queue-Wait-Ms", strconv.FormatInt(res.QueueWaitMs, 10))
 		}
+		s.logInfo("Responses", "non-stream ok model=%s dur=%dms finish=%s calls=%d keepalive=%v", res.Model, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed())
 		writeJSON(kw, http.StatusOK, buildResponsesPayload(respID, msgID, created, res))
 		return
 	}

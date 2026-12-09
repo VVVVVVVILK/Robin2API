@@ -49,7 +49,7 @@ func (kw *nonstreamKeepaliveWriter) beat() {
 	if !kw.committed {
 		h := kw.w.Header()
 		h.Set("Content-Type", "application/json; charset=utf-8")
-		h.Set("Cache-Control", "no-cache, no-store")
+		h.Set("Cache-Control", "no-cache, no-store, no-transform")
 		h.Set("X-Accel-Buffering", "no")
 		h.Set("X-Robin-Keepalive", "1")
 		kw.w.WriteHeader(http.StatusOK)
@@ -141,7 +141,7 @@ func (sk *streamKeepalive) openHeadersLocked(keepalive bool) {
 	}
 	h := sk.w.Header()
 	h.Set("Content-Type", "text/event-stream; charset=utf-8")
-	h.Set("Cache-Control", "no-cache, no-store")
+	h.Set("Cache-Control", "no-cache, no-store, no-transform")
 	h.Set("Connection", "keep-alive")
 	h.Set("X-Accel-Buffering", "no")
 	if keepalive {

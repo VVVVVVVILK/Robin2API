@@ -128,6 +128,12 @@ func (sp *Splitter) InToolFence() bool {
 	return sp.phase == phaseToolFence
 }
 
+// HasPendingClosingFence reports whether the splitter is inside a tool_call fence
+// whose trailing line buffer (without a terminating '\n' yet) already forms a valid closing fence.
+func (sp *Splitter) HasPendingClosingFence() bool {
+	return sp.phase == phaseToolFence && sp.buf != "" && isFenceEnd(sp.buf, sp.fence.markerChar, sp.fence.markerWidth)
+}
+
 func isAlnumASCII(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }

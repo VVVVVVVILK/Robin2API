@@ -25,6 +25,16 @@ import (
 	"github.com/vilk/robin2api/internal/wire"
 )
 
+// 流式收尾三档默认空闲宽限时长（可通过 Engine 实例字段覆写以便测试）。
+const (
+	// postCompleteGrace: 上游已返回 completed 且已有正文时，若长连接未发 EOF，快速收尾。
+	postCompleteGrace = 2 * time.Second
+	// postToolIdleGrace: 已解析出完整 tool_call 且不在未闭合工具围栏内时，避免继续空等。
+	postToolIdleGrace = 6 * time.Second
+	// postTextIdleGrace: 上游已输出正文但既不发 completed 也不发 EOF 时，静默超过该时长主动收尾。
+	postTextIdleGrace = 40 * time.Second
+)
+
 // ModelSpec 定义对外在 /v1/models 与 MCP 中暴露的模型元数据。
 type ModelSpec struct {
 	ID            string `json:"id"`
@@ -163,8 +173,11 @@ type Engine struct {
 	Uploader    *media.Uploader
 	RPC         *oauth.RobinRPCClient
 	HTTPClient  *http.Client
-	RobinOrigin string
-	TokenURL    string // 测试用令牌接口覆盖地址
+	RobinOrigin       string
+	TokenURL          string        // 测试用令牌接口覆盖地址
+	PostCompleteGrace time.Duration // 可选覆盖 postCompleteGrace（<=0 时使用默认 2s）
+	PostToolIdleGrace time.Duration // 可选覆盖 postToolIdleGrace（<=0 时使用默认 6s）
+	PostTextIdleGrace time.Duration // 可选覆盖 postTextIdleGrace（<=0 时使用默认 40s）
 
 	refreshMu    sync.Mutex
 	refreshLocks map[string]*sync.Mutex
@@ -626,10 +639,19 @@ func (e *Engine) runSingleAttempt(
 		}
 	}()
 
-	const (
-		postCompleteGrace = 2 * time.Second
-		postToolIdleGrace = 6 * time.Second
-	)
+	completeGrace := postCompleteGrace
+	if e.PostCompleteGrace > 0 {
+		completeGrace = e.PostCompleteGrace
+	}
+	toolIdleGrace := postToolIdleGrace
+	if e.PostToolIdleGrace > 0 {
+		toolIdleGrace = e.PostToolIdleGrace
+	}
+	textIdleGrace := postTextIdleGrace
+	if e.PostTextIdleGrace > 0 {
+		textIdleGrace = e.PostTextIdleGrace
+	}
+
 	var idleTimer *time.Timer
 	var idleCh <-chan time.Time
 	resetIdleTimer := func() {
@@ -638,11 +660,17 @@ func (e *Engine) runSingleAttempt(
 			idleTimer = nil
 			idleCh = nil
 		}
+		// 若末尾已出现闭合 ``` 围栏仅缺尾部换行，视同工具块已闭合，避免无 EOF 时死等 10 分钟。
+		pendingClose := splitter.HasPendingClosingFence()
+		inOpenToolFence := splitter.InToolFence() && !pendingClose
+		hasClosedTool := len(toolCalls) > 0 || pendingClose
 		var d time.Duration
-		if modelCompleted && strings.TrimSpace(rawTextSeen) != "" && !splitter.InToolFence() {
-			d = postCompleteGrace
-		} else if len(toolCalls) > 0 && !splitter.InToolFence() {
-			d = postToolIdleGrace
+		if modelCompleted && strings.TrimSpace(rawTextSeen) != "" && !inOpenToolFence {
+			d = completeGrace
+		} else if hasClosedTool && !inOpenToolFence {
+			d = toolIdleGrace
+		} else if strings.TrimSpace(rawTextSeen) != "" && !inOpenToolFence {
+			d = textIdleGrace
 		}
 		if d > 0 {
 			idleTimer = time.NewTimer(d)
@@ -666,7 +694,7 @@ readLoop:
 				break readLoop
 			}
 		case <-idleCh:
-			// 上游已返回 completed 或已生成完整 tool_call 但长连接未发 EOF，主动干净收尾避免卡死。
+			// 上游已返回 completed、已生成完整 tool_call 或正文静默超时但长连接未发 EOF，主动干净收尾避免卡死。
 			earlyStop = true
 			cancel()
 			break readLoop

@@ -187,7 +187,7 @@
   async function checkAuth() {
     try {
       const status = await api('/api/console/auth/status');
-      $('navVersion').textContent = 'v' + (status.version || '1.0.0');
+      $('navVersion').textContent = 'v' + (status.version || '1.1.0');
       if (status.authenticated) {
         csrfToken = status.csrf_token || '';
         enterConsole();

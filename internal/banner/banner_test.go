@@ -18,7 +18,7 @@ func TestBannerRenderWidthAndContent(t *testing.T) {
 		ReadyAccounts:      2,
 		TotalAccounts:      3,
 		PrefixCacheEnabled: true,
-		Version:            "1.0.0",
+		Version:            "1.1.0",
 	})
 	for _, want := range []string{
 		"原生 HTTP/2 多账号轮询池 (Robin2API)",
@@ -27,7 +27,7 @@ func TestBannerRenderWidthAndContent(t *testing.T) {
 		"http://127.0.0.1:8787/mcp",
 		"2 个 (共 3 个)",
 		"已开启 (Robin 1014 临时会话续传)",
-		"[ 系统状态 ] 已成功启动 | 作者: VILK | 版本: v1.0.0",
+		"[ 系统状态 ] 已成功启动 | 作者: VILK | 版本: v1.1.0",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("rendered banner missing %q:\n%s", want, out)

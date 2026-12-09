@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/vilk/robin2api/internal/engine"
 	"github.com/vilk/robin2api/internal/media"
@@ -83,6 +84,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 
 	msgID := "msg_" + randHex(12)
+	reqStart := time.Now()
 
 	if !parsed.Stream {
 		kw, stopKA := newNonstreamKeepalive(w)
@@ -91,7 +93,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		res, err := s.Engine.ExecuteTurn(r.Context(), turnReq)
 		if err != nil {
 			stopKA()
-			s.logWarn("Anthropic", "turn failed model=%s err=%v", spec.ID, err)
+			s.logWarn("Anthropic", "non-stream failed model=%s dur=%dms keepalive=%v err=%v", spec.ID, time.Since(reqStart).Milliseconds(), kw.Committed(), err)
 			writeAnthropicTurnError(kw, err)
 			return
 		}
@@ -100,6 +102,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			kw.Header().Set("X-Robin-Prefix-Cache", res.PrefixCacheState)
 			kw.Header().Set("X-Robin-Queue-Wait-Ms", strconv.FormatInt(res.QueueWaitMs, 10))
 		}
+		s.logInfo("Anthropic", "non-stream ok model=%s dur=%dms finish=%s calls=%d keepalive=%v", res.Model, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed())
 		payload := translator.BuildAnthropicMessage(msgID, res.Model, res.Text, res.ToolCalls, res.PromptTokens, res.CompletionTokens, res.CachedTokens)
 		writeJSON(kw, http.StatusOK, payload)
 		return

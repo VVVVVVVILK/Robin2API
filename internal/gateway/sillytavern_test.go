@@ -341,3 +341,198 @@ func TestStreamingRequiredToolCallAutoRecoveryAndMidStreamRevision(t *testing.T)
 		t.Fatalf("expected post-revision continuation without truncation, got %s", string(revSSE))
 	}
 }
+
+func buildIncompleteCarbonFrame(convID, text string) []byte {
+	modelResp := wire.Concat(
+		wire.FieldString(1, "resp-carbon-1"),
+		wire.FieldBytes(2, wire.FieldString(1, text)),
+	)
+	clientResp := wire.Concat(
+		wire.FieldBytes(1, modelResp),
+		wire.FieldBytes(2, wire.Concat(wire.FieldString(1, convID), wire.FieldString(2, "req-carbon-1"))),
+		wire.FieldString(30, "Gemini Carbon"),
+		wire.FieldVarint(41, 8),
+		wire.FieldVarint(42, 2),
+	)
+	outer := wire.FieldBytes(1003, wire.FieldBytes(1, clientResp))
+	framed, _ := wire.FrameGRPC(outer)
+	return framed
+}
+
+func TestGatewayIdleTerminationWithoutCompletedOrEOFStreamingAndNonStreaming(t *testing.T) {
+	origDelay, origInterval := keepaliveStartDelay, keepaliveInterval
+	keepaliveStartDelay = 30 * time.Millisecond
+	keepaliveInterval = 25 * time.Millisecond
+	t.Cleanup(func() {
+		keepaliveStartDelay = origDelay
+		keepaliveInterval = origInterval
+	})
+
+	const part1 = "山风顺着采石场空旷的岩壁缓缓吹过，"
+	const fullText = "山风顺着采石场空旷的岩壁缓缓吹过，远处的松林翻起一阵阵低沉沙哑的绿浪。"
+
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != wire.RPCProcessQuery {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/grpc")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+
+		_, _ = w.Write(buildIncompleteCarbonFrame("conv-carbon-hang", part1))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(20 * time.Millisecond)
+		_, _ = w.Write(buildIncompleteCarbonFrame("conv-carbon-hang", fullText))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		// 模拟上游吐完正文后既不发 Completed 也不发 EOF，挂起直到网关 idle 取消。
+		<-r.Context().Done()
+	}))
+	t.Cleanup(mockUpstream.Close)
+
+	st, err := store.Open(t.TempDir(), "test-admin-pass-123456")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := st.UpsertAccount(&store.AccountRecord{
+		ID:           "acc_ultra_1",
+		Email:        "ultra@example.test",
+		Enabled:      true,
+		AccessToken:  "valid-token",
+		RefreshToken: "valid-refresh",
+		ExpiresAt:    time.Now().Add(time.Hour).UnixMilli(),
+		Subscription: oauth.SubscriptionInfo{Tier: "ultra"},
+	}); err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	_, apiKey, err := st.CreateAPIKey("idle-key")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+
+	eng := engine.New(st, proxy.NewDialer(""))
+	eng.HTTPClient = mockUpstream.Client()
+	eng.RobinOrigin = mockUpstream.URL
+	eng.RPC.Origin = mockUpstream.URL
+	eng.TokenURL = mockUpstream.URL + "/token"
+	eng.PostTextIdleGrace = 90 * time.Millisecond
+
+	srv := NewServer(eng)
+	t.Cleanup(srv.CloseFlows)
+	apiSrv := httptest.NewServer(srv.Handler())
+	t.Cleanup(apiSrv.Close)
+
+	doPost := func(path, body string) (*http.Response, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, apiSrv.URL+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s expected 200, got %d: %s", path, resp.StatusCode, string(raw))
+		}
+		return resp, raw
+	}
+
+	// 1. OpenAI /v1/chat/completions 非流式（含前导 \n 保活心跳 + 完整 JSON）
+	resp, raw := doPost("/v1/chat/completions", `{"model":"gemini-carbon","stream":false,"messages":[{"role":"user","content":"继续"}]}`)
+	if resp.Header.Get("X-Robin-Keepalive") != "1" {
+		t.Fatalf("chat non-stream expected X-Robin-Keepalive=1, got %q", resp.Header.Get("X-Robin-Keepalive"))
+	}
+	if !strings.Contains(resp.Header.Get("Cache-Control"), "no-transform") || resp.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("chat non-stream expected no-transform & X-Accel-Buffering=no, got cc=%q xab=%q", resp.Header.Get("Cache-Control"), resp.Header.Get("X-Accel-Buffering"))
+	}
+	if !strings.HasPrefix(string(raw), "\n") {
+		t.Fatalf("chat non-stream expected leading keepalive newline, got %q", string(raw[:min(24, len(raw))]))
+	}
+	var chatOut struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &chatOut); err != nil {
+		t.Fatalf("chat non-stream JSON unmarshal failed: %v (raw=%q)", err, string(raw))
+	}
+	if len(chatOut.Choices) != 1 || chatOut.Choices[0].FinishReason != "stop" || chatOut.Choices[0].Message.Content != fullText || chatOut.Usage.CompletionTokens <= 0 {
+		t.Fatalf("unexpected chat non-stream output: %+v", chatOut)
+	}
+
+	// 2. OpenAI /v1/chat/completions 流式
+	_, raw = doPost("/v1/chat/completions", `{"model":"gemini-carbon","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"继续"}]}`)
+	chatSSE := string(raw)
+	if !strings.Contains(chatSSE, part1) || !strings.Contains(chatSSE, "低沉沙哑的绿浪。") || !strings.Contains(chatSSE, `"finish_reason":"stop"`) || !strings.Contains(chatSSE, `"completion_tokens":`) || !strings.Contains(chatSSE, "data: [DONE]") {
+		t.Fatalf("incomplete chat stream SSE: %s", chatSSE)
+	}
+
+	// 3. OpenAI /v1/responses 非流式
+	resp, raw = doPost("/v1/responses", `{"model":"gemini-carbon","stream":false,"input":"继续"}`)
+	if resp.Header.Get("X-Robin-Keepalive") != "1" {
+		t.Fatalf("responses non-stream expected X-Robin-Keepalive=1")
+	}
+	var respOut struct {
+		Status     string `json:"status"`
+		OutputText string `json:"output_text"`
+		Usage      struct {
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &respOut); err != nil {
+		t.Fatalf("responses non-stream JSON unmarshal failed: %v (raw=%q)", err, string(raw))
+	}
+	if respOut.Status != "completed" || respOut.OutputText != fullText || respOut.Usage.OutputTokens <= 0 {
+		t.Fatalf("unexpected responses non-stream output: %+v", respOut)
+	}
+
+	// 4. OpenAI /v1/responses 流式
+	_, raw = doPost("/v1/responses", `{"model":"gemini-carbon","stream":true,"input":"继续"}`)
+	respSSE := string(raw)
+	if !strings.Contains(respSSE, "event: response.output_text.done") || !strings.Contains(respSSE, fullText) || !strings.Contains(respSSE, "event: response.completed") {
+		t.Fatalf("incomplete responses stream SSE: %s", respSSE)
+	}
+
+	// 5. Anthropic /v1/messages 非流式
+	resp, raw = doPost("/v1/messages", `{"model":"gemini-carbon","stream":false,"max_tokens":1024,"messages":[{"role":"user","content":"继续"}]}`)
+	if resp.Header.Get("X-Robin-Keepalive") != "1" {
+		t.Fatalf("anthropic non-stream expected X-Robin-Keepalive=1")
+	}
+	var anthOut struct {
+		Type       string `json:"type"`
+		StopReason string `json:"stop_reason"`
+		Content    []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		Usage struct {
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &anthOut); err != nil {
+		t.Fatalf("anthropic non-stream JSON unmarshal failed: %v (raw=%q)", err, string(raw))
+	}
+	if anthOut.Type != "message" || anthOut.StopReason != "end_turn" || len(anthOut.Content) != 1 || anthOut.Content[0].Text != fullText || anthOut.Usage.OutputTokens <= 0 {
+		t.Fatalf("unexpected anthropic non-stream output: %+v", anthOut)
+	}
+
+	// 6. Anthropic /v1/messages 流式
+	_, raw = doPost("/v1/messages", `{"model":"gemini-carbon","stream":true,"max_tokens":1024,"messages":[{"role":"user","content":"继续"}]}`)
+	anthSSE := string(raw)
+	if !strings.Contains(anthSSE, "event: content_block_delta") || !strings.Contains(anthSSE, `"stop_reason":"end_turn"`) || !strings.Contains(anthSSE, "event: message_stop") {
+		t.Fatalf("incomplete anthropic stream SSE: %s", anthSSE)
+	}
+}
