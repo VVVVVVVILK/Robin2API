@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="cyber-dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#171629">
+  <title>ROBIN2API · 控制台</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=DM+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;700;900&display=swap">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <nav class="nav" aria-label="主导航">
+      <a class="brand" href="#overview" id="brandLink">
+        <span class="brand-icon" aria-hidden="true"></span>
+        <span>ROBIN2API</span>
+      </a>
+      <div class="tab-bar" id="tabBar" hidden>
+        <button class="tab-btn active" data-tab="overview" type="button">系统概览</button>
+        <button class="tab-btn" data-tab="accounts" type="button">账号管理</button>
+        <button class="tab-btn" data-tab="models" type="button">模型列表</button>
+        <button class="tab-btn" data-tab="keys" type="button">API 密钥</button>
+        <button class="tab-btn" data-tab="logs" type="button">运行日志</button>
+        <button class="tab-btn" data-tab="settings" type="button">系统设置</button>
+      </div>
+      <div class="nav-right">
+        <button class="theme-switch" id="btnThemeSwitch" type="button" title="当前主题：暗夜赛博（点击切换）" aria-label="切换界面主题">☾</button>
+        <span class="nav-pill" id="navVersion">v1.0.0</span>
+        <button class="nav-logout" id="btnLogout" type="button" hidden>退出</button>
+      </div>
+    </nav>
+  </header>
+
+  <!-- 首次设置密码 / 管理员登录 -->
+  <section class="login-stage" id="authView" hidden>
+    <div class="login-card">
+      <span class="eyebrow"><i></i>ROBIN2API · VILK</span>
+      <h1><span class="moon">ROBIN</span><span class="motel">2API</span></h1>
+
+      <div id="setupBox" hidden>
+        <p class="login-sub">首次启动请先设置管理员密码（至少 6 位），设置完成后将自动进入控制台并保存在 <code>./data/state.json</code>。</p>
+        <form id="setupForm" class="login-form">
+          <div class="field-light">
+            <label for="setupPassword">设置管理员密码</label>
+            <input id="setupPassword" type="password" minlength="6" autocomplete="new-password" placeholder="请输入至少 6 位密码" required>
+          </div>
+          <div class="field-light">
+            <label for="setupConfirm">确认管理员密码</label>
+            <input id="setupConfirm" type="password" minlength="6" autocomplete="new-password" placeholder="请再次输入密码" required>
+          </div>
+          <p class="form-err" id="setupError" hidden></p>
+          <button class="btn-primary-full" type="submit">保存密码并进入控制台 ↗</button>
+        </form>
+      </div>
+
+      <div id="loginBox" hidden>
+        <form id="loginForm" class="login-form">
+          <div class="field-light">
+            <label for="loginPassword">管理员密码</label>
+            <input id="loginPassword" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required>
+          </div>
+          <p class="form-err" id="loginError" hidden></p>
+          <button class="btn-primary-full" type="submit">进入控制台 ↗</button>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- 主控制台（6 个独立单页 Tab） -->
+  <main id="appView" hidden>
+
+    <!-- TAB 1: 系统概览（紧凑一屏全览） -->
+    <section class="tab-panel active" id="tab-overview">
+      <div class="hero">
+        <div class="hero-inner">
+          <div class="hero-copy">
+            <span class="eyebrow"><i></i>支持 OpenAI / Anthropic / MCP</span>
+            <h1><span class="moon">ROBIN</span><span class="motel">2API</span></h1>
+          </div>
+          <div class="hero-orbital" aria-hidden="true">
+            <div class="orbit"></div>
+            <div class="moon-ball">
+              <span class="vacancy-stamp" id="heroStamp">待命中</span>
+            </div>
+            <div class="satellite"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="page-wrap ov-page-wrap">
+        <div class="section-head ov-head">
+          <div class="ov-title-row">
+            <h2>系统概览</h2>
+            <div class="ov-sub-meta">
+              <span>监听 <strong id="ovListen">127.0.0.1:8787</strong></span>
+              <span>·</span>
+              <span>已运行 <strong id="ovUptime">0秒</strong></span>
+              <span>·</span>
+              <span>启动于 <strong id="ovStartedAt">-</strong></span>
+            </div>
+          </div>
+          <div class="head-actions">
+            <button class="btn-outline btn-compact" id="btnOverviewRefresh" type="button">刷新数据 ↻</button>
+            <button class="btn-accent btn-compact" id="btnOverviewGoOAuth" type="button">+ 授权新账号 ↗</button>
+          </div>
+        </div>
+
+        <div class="ov-dash-grid">
+          <!-- 卡片 1: 账号池状态 -->
+          <article class="ov-card">
+            <div class="ov-card-head">
+              <h3>账号池状态</h3>
+              <span class="ov-card-tag">账号池</span>
+            </div>
+            <div class="ov-ready-big" id="ovReadyRatio">就绪 0 / 0</div>
+
+            <div class="ov-prog-block">
+              <div class="ov-prog-label">
+                <span>配额健康度 / 可用比例</span>
+                <strong id="ovHealthPct">0%</strong>
+              </div>
+              <div class="ov-prog-track">
+                <div class="ov-prog-fill" id="ovHealthBar" style="width:0%"></div>
+              </div>
+            </div>
+
+            <div class="ov-prog-block">
+              <div class="ov-prog-label">
+                <span>并发槽位占用</span>
+                <strong id="ovConcText">0 / 12</strong>
+              </div>
+              <div class="ov-prog-track">
+                <div class="ov-prog-fill accent" id="ovConcBar" style="width:0%"></div>
+              </div>
+              <div class="ov-prog-note" id="ovQueueSub">当前排队：0 人</div>
+            </div>
+
+            <div class="ov-card-foot">
+              <span>已停用 <strong id="ovDisabledCount">0</strong></span>
+              <span>失效 / 需重登 <strong id="ovReconnectCount">0</strong></span>
+            </div>
+          </article>
+
+          <!-- 卡片 2: 网关运行指标 -->
+          <article class="ov-card">
+            <div class="ov-card-head">
+              <h3>网关运行指标</h3>
+              <span class="ov-card-tag">运行指标</span>
+            </div>
+            <div class="ov-big-wrap">
+              <span class="ov-big-label">今日请求数</span>
+              <div class="ov-big-num" id="ovTodayRequests">0</div>
+            </div>
+            <div class="ov-kv-list">
+              <div class="ov-kv-row">
+                <span>累计请求</span>
+                <strong id="ovTotalRequests">0</strong>
+              </div>
+              <div class="ov-kv-row">
+                <span>可用模型数</span>
+                <strong id="ovModels">0</strong>
+              </div>
+              <div class="ov-kv-row">
+                <span>密钥鉴权状态</span>
+                <strong id="ovAuthState">未开启</strong>
+              </div>
+              <div class="ov-kv-row">
+                <span>多轮省流缓存</span>
+                <strong id="ovCache">已关闭</strong>
+              </div>
+              <div class="ov-kv-row">
+                <span>全局代理状态</span>
+                <strong id="ovProxy">直连</strong>
+              </div>
+            </div>
+          </article>
+
+          <!-- 卡片 3: 最近配额与异常监控 -->
+          <article class="ov-card">
+            <div class="ov-card-head">
+              <h3>最近配额与异常监控</h3>
+              <span class="ov-card-tag">实时监控</span>
+            </div>
+            <div class="ov-stat-pills">
+              <span class="ov-pill err">错误 <strong id="ovErrCnt">0</strong></span>
+              <span class="ov-pill warn">警告 <strong id="ovWarnCnt">0</strong></span>
+              <span class="ov-pill">配额异常 <strong id="ovAbnormalCnt">0</strong></span>
+            </div>
+            <div class="quota-event-list" id="quotaEventList"></div>
+          </article>
+        </div>
+
+        <!-- 底部通栏卡片: 接口地址一览（两列紧凑网格） -->
+        <section class="ov-endpoints-card">
+          <div class="panel-head-row ov-ep-head">
+            <h3>接口地址一览</h3>
+            <span class="ov-ep-hint">点击右侧按钮即可一键复制对应接口地址</span>
+          </div>
+          <div class="endpoint-list" id="endpointList"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 2: 账号管理 -->
+    <section class="tab-panel" id="tab-accounts" hidden>
+      <div class="page-wrap">
+        <div class="section-head">
+          <div>
+            <h2>账号管理</h2>
+          </div>
+          <div class="head-actions">
+            <button class="btn-accent" id="btnStartOAuthMain" type="button">+ 添加账号</button>
+            <button class="btn-outline" id="btnRefreshAllAccounts" type="button">刷新全部额度 ↻</button>
+          </div>
+        </div>
+
+        <div class="desk-grid">
+          <div class="desk-left">
+            <div class="account-grid" id="accountGrid"></div>
+            <div class="empty-box" id="emptyAccounts" hidden>
+              <div class="empty-icon">☾</div>
+              <h3>尚未接入 Google 账号</h3>
+              <p>点击「+ 添加账号」完成授权即可。</p>
+            </div>
+          </div>
+
+          <aside class="control-panel" id="controlPanel">
+            <span class="panel-kicker">账号操作台</span>
+            <h3 id="panelTitle">未选中账号</h3>
+            <p class="desc" id="panelSub">请从左侧点击任意账号卡片，查看详情、刷新配额、确认服务条款或进行对话测试。</p>
+
+            <div id="panelAccountControls" hidden>
+              <div class="panel-meta-row">
+                <span>订阅等级</span>
+                <strong id="panelTier">未检测</strong>
+              </div>
+              <div class="panel-meta-row">
+                <span>主服务条款</span>
+                <strong id="panelTerms">未检测</strong>
+              </div>
+              <div class="panel-meta-row">
+                <span>配额摘要</span>
+                <strong id="panelQuota">未探测</strong>
+              </div>
+
+              <div class="form-field">
+                <label for="editLabelInput">备注名称</label>
+                <div class="inline-edit">
+                  <input id="editLabelInput" type="text" maxlength="64" placeholder="输入账号备注名">
+                  <button class="btn-mini-accent" id="btnSaveLabel" type="button">保存</button>
+                </div>
+              </div>
+
+              <div class="panel-actions-grid">
+                <button class="btn-panel-outline" id="btnToggleEnable" type="button">暂停账号</button>
+                <button class="btn-panel-outline" id="btnRefreshAccount" type="button">单号测活与配额</button>
+                <button class="btn-panel-outline" id="btnAcceptTerms" type="button">确认服务条款</button>
+                <button class="btn-panel-outline" id="btnReconnect" type="button">重新登录授权</button>
+              </div>
+
+              <div class="form-field">
+                <label for="testModelSelect">快速对话测试</label>
+                <select id="testModelSelect">
+                  <option value="gemini-neon">gemini-neon（主力均衡）</option>
+                  <option value="gemini-carbon">gemini-carbon（深度推理）</option>
+                  <option value="gemini-hydrogen">gemini-hydrogen（日常轻量）</option>
+                  <option value="gemini-flash-lite">gemini-flash-lite（极速响应）</option>
+                  <option value="gemini-auto">gemini-auto（自动选择）</option>
+                </select>
+                <div class="inline-edit">
+                  <input id="testPromptInput" type="text" value="请只回复正常两个字" placeholder="输入测试内容">
+                  <button class="btn-mini-accent" id="btnRunTest" type="button">发送</button>
+                </div>
+                <pre class="test-output" id="testOutput" hidden></pre>
+              </div>
+
+              <button class="btn-panel-danger" id="btnDeleteAccount" type="button">删除此账号</button>
+            </div>
+
+            <div class="panel-divider"></div>
+            <button class="submit-book" id="btnNewOAuthPanel" type="button">新增 Google 账号授权 ↗</button>
+            <p class="fine">点击后在浏览器登录 Google，把跳转后的完整地址栏链接粘贴回来即可完成添加。</p>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 模型列表（按实际启用账号实时生效） -->
+    <section class="tab-panel" id="tab-models" hidden>
+      <div class="page-wrap">
+        <div class="section-head">
+          <div>
+            <h2>模型列表</h2>
+          </div>
+          <div class="head-actions">
+            <button class="btn-accent" id="btnRefreshModels" type="button">刷新模型目录 ↻</button>
+          </div>
+        </div>
+
+        <div class="empty-box" id="emptyModels" hidden>
+          <div class="empty-icon">✦</div>
+          <h3>当前暂无可用模型</h3>
+          <p>请先在「账号管理」中登录并启用至少一个有效的 Google 账号，再点击右上角「刷新模型目录 ↻」。</p>
+          <div style="margin-top:16px">
+            <button class="btn-accent" id="btnModelsGoAccounts" type="button">前往账号管理 ↗</button>
+          </div>
+        </div>
+
+        <div class="model-grid" id="modelGrid"></div>
+
+        <!-- 自定义模型别名映射 -->
+        <div class="panel-surface alias-panel" id="aliasPanel">
+          <div class="panel-head-row">
+            <h3>自定义模型别名映射</h3>
+            <span class="key-meta">可将任意客户端模型名（如 <code>gpt-4o</code>）映射到当前可用的 Gemini 模型</span>
+          </div>
+          <div class="alias-form">
+            <input id="aliasFromInput" type="text" maxlength="64" placeholder="客户端请求名，例如 gpt-4o">
+            <select id="aliasToSelect">
+              <option value="gemini-neon">→ gemini-neon</option>
+              <option value="gemini-carbon">→ gemini-carbon</option>
+              <option value="gemini-hydrogen">→ gemini-hydrogen</option>
+              <option value="gemini-flash-lite">→ gemini-flash-lite</option>
+              <option value="gemini-auto">→ gemini-auto</option>
+            </select>
+            <button class="btn-accent" id="btnAddAlias" type="button">添加别名</button>
+          </div>
+          <div class="alias-list" id="aliasList"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: API 密钥 -->
+    <section class="tab-panel" id="tab-keys" hidden>
+      <div class="page-wrap">
+        <div class="section-head">
+          <h2>API 密钥</h2>
+          <div class="key-create-bar">
+            <input id="newKeyName" type="text" maxlength="64" placeholder="输入备注，留空默认「默认密钥」">
+            <button class="btn-accent" id="btnCreateKey" type="button">签发新密钥 ↗</button>
+          </div>
+        </div>
+        <div class="keys-list" id="keysList"></div>
+      </div>
+    </section>
+
+    <!-- TAB 5: 运行日志 -->
+    <section class="tab-panel" id="tab-logs" hidden>
+      <div class="page-wrap">
+        <div class="section-head">
+          <h2>运行日志</h2>
+          <div class="log-controls">
+            <div class="level-pills" id="logLevelPills">
+              <button class="lvl-btn active" data-level="ALL" type="button">全部</button>
+              <button class="lvl-btn" data-level="DEBUG" type="button">调试</button>
+              <button class="lvl-btn" data-level="INFO" type="button">信息</button>
+              <button class="lvl-btn" data-level="WARN" type="button">警告</button>
+              <button class="lvl-btn" data-level="ERROR" type="button">错误</button>
+            </div>
+            <input id="logSearchInput" type="text" placeholder="输入关键词搜索日志...">
+            <label class="auto-refresh-lbl">
+              <input id="logAutoRefresh" type="checkbox" checked>
+              <span>自动刷新</span>
+            </label>
+            <button class="btn-outline" id="btnRefreshLogs" type="button">刷新</button>
+            <button class="btn-badge" id="btnClearLogs" type="button">清空</button>
+          </div>
+        </div>
+        <div class="log-terminal" id="logTerminal"></div>
+      </div>
+    </section>
+
+    <!-- TAB 6: 系统设置（全大白话中文） -->
+    <section class="tab-panel" id="tab-settings" hidden>
+      <div class="page-wrap">
+        <div class="section-head">
+          <h2>系统设置</h2>
+          <button class="btn-accent" id="btnSaveSettings" type="button">保存并立即生效 ✦</button>
+        </div>
+
+        <div class="settings-grid">
+          <article class="panel-surface set-card">
+            <span class="set-icon">◉</span>
+            <h3>多轮对话省流缓存</h3>
+            <p>开启后多轮对话只发新消息，大幅节省账号周额度并加快回复速度（兼容各类客户端工具调用）。</p>
+            <label class="toggle-row">
+              <input id="setPrefixCache" type="checkbox">
+              <span>开启多轮对话省流缓存</span>
+            </label>
+            <div class="stat-note" id="cacheStatsNote">命中 0 次 · 缓存会话 0 条 · 节省 0 KB</div>
+          </article>
+
+          <article class="panel-surface set-card">
+            <span class="set-icon">✦</span>
+            <h3>并发排队控制</h3>
+            <p>超过最大并发时自动排队等待；等待超时填 0 表示队列满时直接提示繁忙。</p>
+            <div class="set-pair">
+              <label>最大并发数 <input id="setMaxConc" type="number" min="1" max="128"></label>
+              <label>等待超时（毫秒） <input id="setQueueWait" type="number" min="0" max="90000" step="100"></label>
+              <label>最大排队人数 <input id="setQueuePending" type="number" min="1" max="32"></label>
+            </div>
+          </article>
+
+          <article class="panel-surface set-card">
+            <span class="set-icon">☄</span>
+            <h3>限流自动重试次数</h3>
+            <p>遇到上游临时限流时自动等待重试的次数（0～2 次）；额度真正耗尽时不会盲目重试。</p>
+            <div class="set-pair">
+              <label>自动重试次数（0～2） <input id="setBackoff" type="number" min="0" max="2"></label>
+              <label>单次最大图片数 <input id="setMaxImages" type="number" min="0" max="256"></label>
+              <label>运行日志级别
+                <select id="setLogLevel">
+                  <option value="debug">调试 (debug)</option>
+                  <option value="info">信息 (info)</option>
+                  <option value="warn">警告 (warn)</option>
+                  <option value="error">错误 (error)</option>
+                </select>
+              </label>
+            </div>
+          </article>
+
+          <article class="panel-surface set-card">
+            <span class="set-icon">⌁</span>
+            <h3>网络代理与测速</h3>
+            <p>支持 <code>http://</code>、<code>https://</code> 与 <code>socks5://</code> 代理地址，留空则沿用系统网络设置。</p>
+            <div class="set-pair">
+              <label>出站代理地址 <input id="setProxy" type="text" placeholder="例如 http://127.0.0.1:7890 或 socks5://..."></label>
+            </div>
+            <button class="btn-mini-accent proxy-test-btn" id="btnTestProxy" type="button">一键测速 / 测活 ↗</button>
+            <div class="stat-note" id="proxyTestResult"></div>
+          </article>
+        </div>
+        <p class="save-toast" id="settingsToast" hidden></p>
+
+        <div class="panel-surface pw-card">
+          <h3>修改管理员登录密码</h3>
+          <form id="changePwForm" class="pw-grid">
+            <div class="field-light">
+              <label for="curPwInput">当前密码</label>
+              <input id="curPwInput" type="password" required>
+            </div>
+            <div class="field-light">
+              <label for="newPwInput">新密码（至少 6 位）</label>
+              <input id="newPwInput" type="password" minlength="6" required>
+            </div>
+            <div class="field-light">
+              <label for="confirmPwInput">确认新密码</label>
+              <input id="confirmPwInput" type="password" minlength="6" required>
+            </div>
+            <button class="btn-accent" type="submit">更新密码 ✦</button>
+          </form>
+        </div>
+
+        <div class="panel-surface mobile-app-card" id="mobileAppCard">
+          <h3>界面与登录</h3>
+          <div class="mobile-app-actions">
+            <button class="btn-outline" id="btnMobileThemeSwitch" type="button">切换主题（暗夜赛博）</button>
+            <button class="btn-badge" id="btnMobileLogout" type="button">退出管理台登录</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>ROBIN2API © 2026 VILK · MIT 开源协议</span>
+      <span>ROBIN2API</span>
+    </footer>
+  </main>
+
+  <!-- 手机端 / Android App 固定底部导航栏 -->
+  <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="移动端主导航" hidden>
+    <button class="mb-tab active" data-tab="overview" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="5" rx="1"/><rect x="13" y="10" width="8" height="11" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/></svg>
+      <span>概览</span>
+    </button>
+    <button class="mb-tab" data-tab="accounts" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg>
+      <span>账号</span>
+    </button>
+    <button class="mb-tab" data-tab="models" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,3 21,8 12,13 3,8"/><polyline points="3,13 12,18 21,13"/><polyline points="3,17 12,22 21,17"/></svg>
+      <span>模型</span>
+    </button>
+    <button class="mb-tab" data-tab="keys" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="14" r="4"/><path d="M11.5 11.5L20 3M17 6l3 3M14.5 8.5l2.5 2.5"/></svg>
+      <span>密钥</span>
+    </button>
+    <button class="mb-tab" data-tab="logs" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><polyline points="7,9 10,12 7,15"/><line x1="12" y1="15" x2="17" y2="15"/></svg>
+      <span>日志</span>
+    </button>
+    <button class="mb-tab" data-tab="settings" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
+      <span>设置</span>
+    </button>
+  </nav>
+
+  <!-- 弹窗：新签发 API 密钥 -->
+  <dialog id="keyTicketDialog">
+    <div class="ticket">
+      <button class="dialog-close-x" id="btnKeyDialogX" type="button" aria-label="关闭弹窗">×</button>
+      <div class="ticket-icon">✦</div>
+      <h2>API 密钥已签发</h2>
+      <p id="keyTicketMeta">密钥仅显示这一次，请立即复制并妥善保存。</p>
+      <div class="code" id="keyTicketValue">vk-000000</div>
+      <div class="ticket-actions">
+        <button class="btn-accent" id="btnCopyKey" type="button">复制密钥</button>
+        <button class="btn-outline" id="btnCopyKeySnippet" type="button">复制 Claude Code 配置</button>
+        <button class="close-ticket" id="btnCloseKeyTicket" type="button">我已保存 ✦</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 弹窗：Google 账号手动粘贴回调授权 -->
+  <dialog id="oauthTicketDialog">
+    <div class="ticket">
+      <button class="dialog-close-x" id="btnOAuthDialogX" type="button" aria-label="关闭弹窗">×</button>
+      <div class="ticket-icon">☾</div>
+      <h2 id="oauthTicketTitle">Google 账号授权</h2>
+      <p id="oauthTicketStatus">步骤 1：点击下方按钮在浏览器完成 Google 登录（跳转后浏览器显示无法访问属正常现象）。</p>
+      <div class="code code-url" id="oauthAuthUrlDisplay">正在生成授权链接...</div>
+      <div class="ticket-actions">
+        <a class="btn-accent" id="oauthOpenLink" href="#" target="_blank" rel="noopener noreferrer">打开授权页 ↗</a>
+        <button class="close-ticket" id="btnCopyOAuthUrl" type="button">复制链接</button>
+      </div>
+
+      <div class="manual-paste" id="oauthManualBox">
+        <div class="manual-paste-title">步骤 2：复制浏览器地址栏跳转后的完整网址，粘贴到下方提交</div>
+        <div class="manual-paste-inner">
+          <input id="oauthCallbackInput" type="text" placeholder="粘贴 http://127.0.0.1:18765/?state=...&code=... 或 ?state=...&code=...">
+          <button class="btn-accent" id="btnSubmitCallback" type="button">提交回调完成授权</button>
+          <p class="form-err" id="oauthCallbackErr" hidden></p>
+        </div>
+      </div>
+
+      <div class="ticket-footer-row">
+        <label class="terms-check">
+          <input id="oauthAcceptTermsCheck" type="checkbox" checked>
+          <span>授权后自动确认 Gemini 主服务条款</span>
+        </label>
+        <button class="close-ticket" id="btnCancelOAuth" type="button">取消授权</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 弹窗：账号额度详情 -->
+  <dialog id="quotaDetailDialog">
+    <div class="ticket quota-modal">
+      <button class="dialog-close-x" id="btnQuotaDialogX" type="button" aria-label="关闭弹窗">×</button>
+      <div class="quota-modal-head">
+        <div>
+          <h2 id="quotaModalTitle">额度详情</h2>
+          <p id="quotaModalSub">-</p>
+        </div>
+        <span class="pill tier-pro" id="quotaModalTier">PRO</span>
+      </div>
+      <div class="quota-modal-body" id="quotaModalBody"></div>
+      <div class="ticket-actions">
+        <button class="btn-accent" id="btnQuotaModalRefresh" type="button">立即刷新额度 ↻</button>
+        <button class="close-ticket" id="btnCloseQuotaModal" type="button">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toast-banner" id="globalToast" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

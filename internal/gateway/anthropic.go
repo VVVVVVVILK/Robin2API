@@ -1,0 +1,195 @@
+package gateway
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+
+	"github.com/vilk/robin2api/internal/engine"
+	"github.com/vilk/robin2api/internal/media"
+	"github.com/vilk/robin2api/internal/toolproto"
+	"github.com/vilk/robin2api/internal/translator"
+)
+
+// handleAnthropicMessages implements POST /v1/messages (Anthropic Messages API),
+// supporting Claude Code and Anthropic SDK clients with streaming SSE, non-streaming JSON,
+// thinking config, multimodal images, and bidirectional tool_use / tool_result translation.
+func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeAnthropicError(w, http.StatusMethodNotAllowed, "invalid_request_error", "POST required")
+		return
+	}
+	keyRec, ok := s.authenticateBearer(r)
+	if !ok {
+		writeAnthropicError(w, http.StatusUnauthorized, "authentication_error", "missing or invalid API key")
+		return
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxRawRequestBody+1))
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
+		return
+	}
+	if len(rawBody) > maxRawRequestBody {
+		writeAnthropicError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request exceeds context window limit")
+		return
+	}
+
+	maxImages := s.Engine.Store.Settings().MaxRequestImages
+	if maxImages == 0 {
+		maxImages = media.MaxImagesHardLimit
+	}
+	parsed, err := translator.ParseAnthropicRequest(rawBody, maxImages)
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	spec, validModel, disabledModel := s.resolveRequestedModel(parsed.Model)
+	if disabledModel {
+		writeAnthropicError(w, http.StatusForbidden, "invalid_request_error", "model is disabled in gateway rules: "+parsed.Model)
+		return
+	}
+	if !validModel {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "unsupported model: "+parsed.Model)
+		return
+	}
+	policy, err := toolproto.CompilePolicy(parsed.Tools, parsed.ToolChoice)
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	sysPrompt, fullPrompt, err := assembleTurnPrompt(parsed.Messages, policy, nil)
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+
+	s.logInfo("Anthropic", "POST /v1/messages model=%s stream=%v tools=%d key=%s", spec.ID, parsed.Stream, len(parsed.Tools), keyRec.Name)
+
+	turnReq := engine.TurnRequest{
+		OwnerID:       keyRec.ID,
+		Partition:     "anthropic",
+		SessionHint:   firstSessionHint(r, parsed.SessionUser),
+		Model:         spec.ID,
+		ThinkingLevel: parsed.ThinkingLevel,
+		Messages:      parsed.Messages,
+		SystemPrompt:  sysPrompt,
+		FullPrompt:    fullPrompt,
+		Images:        parsed.Images,
+		Policy:        policy,
+		RawBodyBytes:  int64(len(rawBody)),
+	}
+
+	msgID := "msg_" + randHex(12)
+
+	if !parsed.Stream {
+		kw, stopKA := newNonstreamKeepalive(w)
+		defer stopKA()
+
+		res, err := s.Engine.ExecuteTurn(r.Context(), turnReq)
+		if err != nil {
+			stopKA()
+			s.logWarn("Anthropic", "turn failed model=%s err=%v", spec.ID, err)
+			writeAnthropicTurnError(kw, err)
+			return
+		}
+		stopKA()
+		if !kw.Committed() {
+			kw.Header().Set("X-Robin-Prefix-Cache", res.PrefixCacheState)
+			kw.Header().Set("X-Robin-Queue-Wait-Ms", strconv.FormatInt(res.QueueWaitMs, 10))
+		}
+		payload := translator.BuildAnthropicMessage(msgID, res.Model, res.Text, res.ToolCalls, res.PromptTokens, res.CompletionTokens, res.CachedTokens)
+		writeJSON(kw, http.StatusOK, payload)
+		return
+	}
+
+	// Streaming SSE path with Anthropic ping keepalive
+	sk := newStreamKeepalive(w, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
+	defer sk.Stop()
+	sw := translator.NewAnthropicStreamWriter(msgID, spec.ID)
+	started := false
+	estInput := (len(fullPrompt) + 3) / 4
+
+	ensureStart := func() error {
+		if started {
+			return nil
+		}
+		started = true
+		for _, frame := range sw.EmitStart(estInput) {
+			if err := sk.WriteChunk(frame); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	turnReq.OnTextDelta = func(delta string) error {
+		if delta == "" {
+			return nil
+		}
+		if err := ensureStart(); err != nil {
+			return err
+		}
+		for _, frame := range sw.EmitTextDelta(delta, estInput) {
+			if err := sk.WriteChunk(frame); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	res, err := s.Engine.ExecuteTurn(r.Context(), turnReq)
+	if err != nil {
+		sk.Stop()
+		s.logWarn("Anthropic", "stream turn failed model=%s err=%v", spec.ID, err)
+		if !sk.HeadersSent() {
+			writeAnthropicTurnError(w, err)
+			return
+		}
+		errPayload, _ := json.Marshal(map[string]any{
+			"type":  "error",
+			"error": map[string]any{"type": "api_error", "message": err.Error()},
+		})
+		_ = sk.WriteChunk([]byte("event: error\ndata: " + string(errPayload) + "\n\n"))
+		return
+	}
+
+	sk.Stop()
+	_ = ensureStart()
+	for _, frame := range sw.EmitFinish(res.ToolCalls, res.PromptTokens, res.CompletionTokens, res.CachedTokens) {
+		_ = sk.WriteChunk(frame)
+	}
+}
+
+func writeAnthropicError(w http.ResponseWriter, status int, errType, message string) {
+	writeJSON(w, status, map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    errType,
+			"message": message,
+		},
+	})
+}
+
+func writeAnthropicTurnError(w http.ResponseWriter, err error) {
+	var te *engine.TurnError
+	if errors.As(err, &te) {
+		if te.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(te.RetryAfter))
+		}
+		et := "api_error"
+		switch {
+		case te.Status == 429:
+			et = "rate_limit_error"
+		case te.Status == 401 || te.Status == 403:
+			et = "authentication_error"
+		case te.Status >= 400 && te.Status < 500:
+			et = "invalid_request_error"
+		}
+		writeAnthropicError(w, te.Status, et, te.Error())
+		return
+	}
+	writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
+}
