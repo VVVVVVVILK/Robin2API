@@ -1,0 +1,99 @@
+# Robin2API
+
+`Robin2API` 是一款使用 Go 1.24+ 纯标准库构建的轻量多协议 AI 网关，面向 Google Gemini 账号池提供多账号轮询调度、配额实时探测、多轮对话省流缓存、三级自动出站代理，以及内嵌式单页 Web 管理台（`go:embed` 单文件打包，零外部运行时依赖）。
+
+> **⚠️ 重要合规提示**：本项目仅限个人学习与技术研究使用，严禁用于任何商业售卖、API 转售、有偿代搭、代充代刷、公开/收费共享池或任何违反上游平台服务条款与法律法规的用途。下载、编译或使用本项目即表示您已阅读并同意文末[免责声明](#免责声明)。
+
+- **作者**：`VILK`
+- **版本**：`v1.0.0`
+- **许可证**：[MIT License](LICENSE)（Copyright © 2026 VILK）
+- **技术栈**：Go 1.24+ 纯标准库（零第三方运行时依赖，不启用 CGO，单页控制台使用 `go:embed` 内嵌）
+
+---
+
+## 核心特性
+
+- **多协议 AI 网关**
+  - `GET /v1/models`：按账号池当前实际启用且具备资格的账号动态生成可用模型目录（无有效账号时返回空列表），支持自定义模型别名与单模型启停规则。
+  - `POST /v1/chat/completions`：兼容 OpenAI Chat Completions 协议（流式 SSE、非流式响应、函数工具调用、结构化 JSON 输出与多模态图片输入）。
+  - `POST /v1/responses`：兼容 OpenAI Responses API 双向转换（含推理强度配置与流式事件）。
+  - `POST /v1/messages`：兼容 Anthropic Messages API 双向转换（含思考模式、Tool Use / Tool Result 与流式 SSE），可直接对接 Claude Code 等客户端。
+  - `POST /mcp`：提供 MCP JSON-RPC 2.0 工具接口。
+- **多账号调度与高可用**
+  - 支持 Google OAuth PKCE 手动粘贴回调授权、服务条款确认、并发单飞自动续期及订阅等级与配额实时探测。
+  - 支持多账号轮询、会话粘性绑定、模型感知并发排队控制、限流自动重试、空响应单次自动重试以及多轮对话省流缓存。
+  - 支持 `vk-` 独立 API 密钥鉴权与管理台密码隔离。
+- **三级动态出站代理**
+  - 当网页「系统设置」出站代理留空时，按优先级自动选择：**手动代理 > 系统环境变量（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`）> Windows 系统代理自动跟随 > 直连**。
+  - 实时响应本地代理开关与端口切换，无需重启服务；在无系统代理的 Linux / macOS 服务器环境下自动直连。
+- **内嵌单页 Web 管理台**
+  - 提供「暗夜赛博（默认）」「暖纸浅色」「奶油复古」三套主题一键切换（`localStorage` 持久化），覆盖「系统概览」「账号管理」「模型列表」「API 密钥」「运行日志」「系统设置」六大模块。
+  - 支持一键并发刷新全部账号额度、查看周额度明细弹窗、四级内存日志实时检索与代理连通性测速。
+
+---
+
+## 快速启动
+
+### 方式一：使用预编译发布包
+
+解压对应平台压缩包后直接运行：
+
+- **Windows**：双击 `start.bat`（自动编译或启动）或直接运行 `robin2api.exe`
+- **Linux / macOS**：执行 `chmod +x robin2api && ./robin2api`
+
+默认监听 `http://127.0.0.1:8787`，首次打开网页管理台按引导设置管理员密码后即可使用。
+
+### 方式二：源码编译（Go 1.24+）
+
+```bash
+# 运行静态检查与全部单元测试
+go vet ./...
+go test ./...
+
+# 跨平台无 CGO 干净编译（剥离本机路径与调试符号）
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o robin2api.exe ./cmd/robin2api
+GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o robin2api ./cmd/robin2api
+GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o robin2api ./cmd/robin2api
+GOOS=darwin  GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o robin2api ./cmd/robin2api
+```
+
+### 常用环境变量
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `ROBIN_HOST` | `127.0.0.1` | 监听地址 |
+| `ROBIN_PORT` | `8787` | 监听端口 |
+| `ROBIN_DATA_DIR` | `./data` | 配置与账号状态持久化目录 |
+| `ROBIN_ADMIN_PASSWORD` | 空（首次网页设置） | 可选预设管理台登录密码 |
+| `ROBIN_OAUTH_CLIENT_ID` | 内置默认值（可选环境变量或 `config.json` 覆盖） | 可选自定义 Google OAuth Client ID |
+| `ROBIN_OAUTH_CLIENT_SECRET` | 内置默认值（可选环境变量或 `config.json` 覆盖） | 可选自定义 Google OAuth Client Secret |
+| `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | 空 | 可选环境变量代理（优先级低于网页手动代理） |
+
+### 接口调用示例
+
+```bash
+# 查询当前账号池可用模型
+curl -s http://127.0.0.1:8787/v1/models \
+  -H "Authorization: Bearer vk-你的密钥"
+
+# OpenAI Chat Completions
+curl -s http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer vk-你的密钥" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gemini-neon","messages":[{"role":"user","content":"你好"}]}'
+
+# Anthropic Messages API
+curl -s http://127.0.0.1:8787/v1/messages \
+  -H "x-api-key: vk-你的密钥" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gemini-neon","max_tokens":256,"messages":[{"role":"user","content":"你好"}]}'
+```
+
+---
+
+## 免责声明
+
+1. **仅限个人学习与技术研究**：本项目（`Robin2API`）仅用于个人学习、技术交流与协议互操作性研究，严禁将本项目（或其源码、编译产物、衍生服务）用于任何形式的商业售卖、API 转售、有偿代搭、代充代刷、公开或收费算力共享池，以及任何违反法律法规的用途。
+2. **无官方关联**：本项目与 Google LLC、OpenAI、Anthropic 或任何其他上游平台均无任何隶属、合作、授权或背书关系。涉及的商标、产品名称及服务权益均归其各自权利人所有。
+3. **合规与风险自负**：通过非官方客户端或网关调用接口可能违反上游平台的用户服务协议（ToS），并可能引发账号受限、配额清零、封禁及其他合规风险。使用者必须在遵守当地法律法规及个人自用范围内谨慎使用本项目；因使用、修改或滥用本项目产生的一切直接或间接后果（包括但不限于账号损失、数据损失及法律责任）均由使用者本人自行承担，项目作者不承担任何责任。
+4. **条款生效**：任何个人或组织在下载、克隆、编译、部署或使用本项目的任意部分时，即视为已充分阅读、理解并完全同意上述全部条款；如不同意，请立即停止使用并删除本项目全部文件。

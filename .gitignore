@@ -1,0 +1,27 @@
+# Runtime state and secrets
+config.json
+auths/
+data/
+*.log
+*.lock
+
+# Build outputs
+bin/
+dist/
+robin2api
+*.exe
+*.zip
+*.apk
+*.jks
+*.keystore
+*.so
+*.test
+coverage.out
+
+# Android build artifacts & local config
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/keystore/
+android/app/src/main/jniLibs/
