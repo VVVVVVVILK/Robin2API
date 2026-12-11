@@ -25,7 +25,7 @@
       </div>
       <div class="nav-right">
         <button class="theme-switch" id="btnThemeSwitch" type="button" title="当前主题：暗夜赛博（点击切换）" aria-label="切换界面主题">☾</button>
-        <span class="nav-pill" id="navVersion">v1.1.0</span>
+        <span class="nav-pill" id="navVersion">v1.1.0-dayie.7</span>
         <button class="nav-logout" id="btnLogout" type="button" hidden>退出</button>
       </div>
     </nav>
@@ -517,15 +517,51 @@
       <button class="dialog-close-x" id="btnOAuthDialogX" type="button" aria-label="关闭弹窗">×</button>
       <div class="ticket-icon">☾</div>
       <h2 id="oauthTicketTitle">Google 账号授权</h2>
-      <p id="oauthTicketStatus">步骤 1：点击下方按钮在浏览器完成 Google 登录（跳转后浏览器显示无法访问属正常现象）。</p>
-      <div class="code code-url" id="oauthAuthUrlDisplay">正在生成授权链接...</div>
+      <p id="oauthTicketStatus">步骤 1：确认这个账号的出口，然后生成授权链接。</p>
+
+      <div class="manual-paste" id="oauthProxyBox">
+        <div class="manual-paste-title">步骤 1：这个账号从哪个网络出去（账号代理，可以留空）</div>
+        <select id="oauthNodeSelect" class="node-select" autocomplete="off" hidden>
+          <option value="">选择出口节点</option>
+        </select>
+        <div class="manual-paste-inner">
+          <input id="oauthProxyInput" type="text" autocomplete="off" spellcheck="false" placeholder="留空使用全局出口；填写后这个账号的登录和所有请求都从该代理出去，例如 socks5://用户名:密码@主机:端口">
+          <button class="btn-accent" id="btnOAuthBegin" type="button">生成授权链接</button>
+          <button class="btn-accent" id="btnOAuthBrowser" type="button" hidden>在服务器浏览器里授权</button>
+        </div>
+        <p class="form-err" id="oauthProxyErr" hidden></p>
+      </div>
+
+      <div class="manual-paste" id="oauthBrowserBox" hidden>
+        <div class="manual-paste-title">在服务器浏览器里授权时，这个账号使用哪一套浏览器指纹</div>
+        <select id="oauthFingerprintSelect" class="node-select" autocomplete="off"></select>
+        <label class="terms-check" id="oauthLoginReuseBox" hidden>
+          <input id="oauthLoginReuseCheck" type="checkbox" checked>
+          <span>沿用 AIStudio2API 的登录状态（授权时不用再输密码）</span>
+        </label>
+        <p class="form-hint" id="oauthBrowserHint"></p>
+        <p class="form-err" id="oauthBrowserErr" hidden></p>
+      </div>
+
+      <!-- 用上面选的出口和指纹在服务器浏览器里打开别的网站（例如用 Google 账号注册 X） -->
+      <div class="manual-paste" id="webLoginBox" hidden>
+        <div class="manual-paste-title">用上面选的出口和指纹打开别的网站（例如用这个 Google 账号注册 X）</div>
+        <div class="manual-paste-inner">
+          <input id="webLoginUrlInput" type="text" autocomplete="off" spellcheck="false" placeholder="要打开的网址，留空 = X 的注册页 https://x.com/i/flow/signup">
+          <button class="btn-accent" id="btnWebLoginOpen" type="button">在服务器浏览器里打开</button>
+        </div>
+        <p class="form-hint">网站看到的浏览器设备和网络与 AIStudio2API 里相同。请在打开的窗口里完成注册或登录（注册 X 时选「使用 Google 注册」），完成后点窗口右上角的「保存登录状态」；直接关闭窗口则什么都不保存。</p>
+        <p class="form-err" id="webLoginErr" hidden></p>
+      </div>
+
+      <div class="code code-url" id="oauthAuthUrlDisplay">尚未生成，请先点击上方「生成授权链接」</div>
       <div class="ticket-actions">
         <a class="btn-accent" id="oauthOpenLink" href="#" target="_blank" rel="noopener noreferrer">打开授权页 ↗</a>
         <button class="close-ticket" id="btnCopyOAuthUrl" type="button">复制链接</button>
       </div>
 
       <div class="manual-paste" id="oauthManualBox">
-        <div class="manual-paste-title">步骤 2：复制浏览器地址栏跳转后的完整网址，粘贴到下方提交</div>
+        <div class="manual-paste-title">步骤 3：复制浏览器地址栏跳转后的完整网址，粘贴到下方提交</div>
         <div class="manual-paste-inner">
           <input id="oauthCallbackInput" type="text" placeholder="粘贴 http://127.0.0.1:18765/?state=...&code=... 或 ?state=...&code=...">
           <button class="btn-accent" id="btnSubmitCallback" type="button">提交回调完成授权</button>
@@ -563,6 +599,7 @@
   </dialog>
 
   <div class="toast-banner" id="globalToast" hidden></div>
+  <script src="/viewer.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

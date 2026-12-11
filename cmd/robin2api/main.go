@@ -171,6 +171,11 @@ func runServe(args []string) error {
 	dialer := proxy.NewDialer(cfg.OutboundProxy)
 	eng := engine.New(st, dialer)
 	srv := gateway.NewServerWithLogger(eng, logger)
+	if f := strings.TrimSpace(os.Getenv("ROBIN_EGRESS_NODES_FILE")); f != "" {
+		srv.EgressNodesFile = f
+	}
+	// The server browser for "authorise in the server browser" is installed on the host, not shipped with the binary.
+	srv.CamoufoxPath = strings.TrimSpace(os.Getenv("ROBIN_CAMOUFOX_PATH"))
 
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	ln, err := net.Listen("tcp", addr)
@@ -209,6 +214,18 @@ func runServe(args []string) error {
 	}
 	if st.NeedsSetup() {
 		logger.Warn("Startup", "首次启动：请打开浏览器访问 http://%s/ 直接设置初始管理员密码", addr)
+	}
+	if srv.EgressNodesFile != "" {
+		// Said once at startup: the console offers no exit selection until the host's node bridge has written the list.
+		if info, serr := os.Stat(srv.EgressNodesFile); serr == nil && info.Size() > 1<<20 {
+			logger.Warn("Startup", "出口节点清单过大（%d 字节），已忽略", info.Size())
+		} else if serr == nil {
+			logger.Info("Startup", "已找到出口节点清单，控制台添加账号时可以选择出口节点")
+		} else if os.IsNotExist(serr) {
+			logger.Info("Startup", "出口节点清单还没有生成（节点桥第一次同步后自动出现），在此之前控制台里不能选择出口节点")
+		} else {
+			logger.Warn("Startup", "出口节点清单读不到，控制台先不能选择出口节点")
+		}
 	}
 
 	sigCh := make(chan os.Signal, 2)

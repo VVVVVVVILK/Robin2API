@@ -999,6 +999,12 @@ code {
   flex-wrap: wrap;
 }
 .acc-meta-line strong { color: var(--ink); }
+.acc-proxy-addr {
+  font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  font-size: 10px;
+  word-break: break-all;
+}
+
 .acc-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1532,6 +1538,16 @@ dialog::backdrop { background: var(--dialog-backdrop); backdrop-filter: blur(4px
   padding: 9px;
   font-size: 11px;
 }
+.node-select {
+  width: 100%;
+  margin-top: 10px;
+  border: 2px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  padding: 9px;
+  font-size: 11px;
+}
+.node-select option { background: var(--panel-bg); color: var(--panel-ink); }
 .ticket-footer-row {
   display: flex;
   justify-content: space-between;
@@ -1840,4 +1856,46 @@ html.is-android-webview .toast-banner {
   .terms-check { justify-content: flex-start; font-size: 11px; }
   .ticket-footer-row .close-ticket { width: 100%; padding: 8px 12px; }
   .toast-banner { right: 12px; left: 12px; bottom: 70px; text-align: center; }
+}
+
+/* Remote browser window (viewer.js) */
+.viewer-root {
+  position: fixed; inset: 0; z-index: 90; display: flex; flex-direction: column;
+  background: var(--bg); color: var(--ink);
+}
+.viewer-bar {
+  flex: none; display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 8px 12px;
+  background: var(--panel-bg); color: var(--panel-ink); border-bottom: 1px solid var(--panel-border);
+}
+.viewer-title { flex: none; max-width: 30vw; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.viewer-address {
+  flex: 1 1 auto; min-width: 0; font-size: 12px; color: var(--panel-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.viewer-status { flex: none; font-size: 12px; color: var(--panel-muted); white-space: nowrap; }
+.viewer-status.is-error { color: var(--term-warn); font-weight: 700; }
+.viewer-btn {
+  flex: none; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--panel-border);
+  background: var(--panel-input-bg); color: var(--panel-ink); font: inherit; font-size: 12px; cursor: pointer;
+}
+.viewer-btn:hover { filter: brightness(1.15); }
+.viewer-close { background: var(--badge); color: var(--badge-ink); }
+.viewer-stage {
+  position: relative; flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center;
+  overflow: auto; padding: 12px;
+}
+.viewer-canvas { background: #fff; box-shadow: 0 0 0 1px var(--border); touch-action: none; }
+.viewer-sink { position: absolute; left: -1px; top: -1px; width: 1px; height: 1px; opacity: 0.01; padding: 0; border: 0; }
+.viewer-dialog {
+  position: absolute; left: 50%; top: 16%; transform: translateX(-50%); z-index: 2; width: min(420px, 92vw); padding: 16px;
+  border-radius: 12px; border: 1px solid var(--panel-border); background: var(--panel-bg); color: var(--panel-ink);
+  box-shadow: 0 12px 40px #0008;
+}
+.viewer-dialog-message { font-size: 14px; white-space: pre-wrap; word-break: break-word; }
+.viewer-dialog-input { width: 100%; margin-top: 12px; }
+.viewer-dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+@media (max-width: 640px) {
+  .viewer-title { display: none; }
+  .viewer-bar { gap: 8px; }
+  .viewer-address { font-size: 11px; }
 }

@@ -16,21 +16,36 @@ import (
 )
 
 // Version 为 Robin2API 当前发布版本号。
-const Version = "1.1.0"
+// Version carries a build suffix so a console served by this build can be told apart from the upstream release.
+const Version = "1.1.0-dayie.7"
 
 // Server 统一提供 OpenAI、Responses、Anthropic Messages、MCP、管理台 API 与内嵌网页端。
 type Server struct {
-	Engine       *engine.Engine
-	Logger       *logging.Logger
-	StartedAt    time.Time
-	UserInfoURL  string // optional override for tests
-	ProxyTestURL string // optional override for tests
+	Engine        *engine.Engine
+	Logger        *logging.Logger
+	StartedAt     time.Time
+	UserInfoURL   string // optional override for tests
+	ProxyTestURL  string // optional override for tests
+	EgressInfoURL string // optional override for the exit-IP lookup service used by the account egress probe
+	// EgressNodesFile optionally names a file written by the host's exit node bridge: one loopback port per exit.
+	// When set, the console lists those exits for selection; empty = the operator types proxy addresses.
+	EgressNodesFile string
+	// CamoufoxPath is the server browser used for "authorise in the server browser": the same Camoufox build
+	// AIStudio2API uses, so one Google account can sign in with the same fingerprint in both services.
+	// Empty = that way of authorising is not offered.
+	CamoufoxPath string
 
-	handler       http.Handler
-	sessionMu     sync.Mutex
-	sessions      map[string]*adminSession
-	flowMu        sync.Mutex
-	flows         map[string]*managedOAuthFlow
+	handler      http.Handler
+	sessionMu    sync.Mutex
+	sessions     map[string]*adminSession
+	flowMu       sync.Mutex
+	flows        map[string]*managedOAuthFlow
+	fingerprints *fingerprintStore
+	browserMu    sync.Mutex
+	browserBusy  string // ID of the server browser authorisation that is running; empty = none
+	// web 是当前（或刚刚结束）的一次「在服务器浏览器里打开网址」，同样占用 browserBusy 这个唯一的名额
+	webMu         sync.Mutex
+	web           *webLoginRun
 	reqMu         sync.Mutex
 	reqDay        string
 	todayRequests int64
@@ -50,12 +65,14 @@ func NewServerWithLogger(eng *engine.Engine, logger *logging.Logger) *Server {
 		logger = logging.New("info", 600)
 	}
 	s := &Server{
-		Engine:    eng,
-		Logger:    logger,
-		StartedAt: time.Now(),
-		sessions:  make(map[string]*adminSession),
-		flows:     make(map[string]*managedOAuthFlow),
+		Engine:       eng,
+		Logger:       logger,
+		StartedAt:    time.Now(),
+		sessions:     make(map[string]*adminSession),
+		flows:        make(map[string]*managedOAuthFlow),
+		fingerprints: newFingerprintStore(eng.Store.DataDir()),
 	}
+	s.fingerprints.removeStaleWork()
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/healthz", s.handleHealthz)
@@ -125,8 +142,10 @@ func (s *Server) CloseFlows() {
 	s.flows = make(map[string]*managedOAuthFlow)
 	s.flowMu.Unlock()
 	for _, f := range flows {
+		s.stopBrowserFlow(f)
 		f.Flow.Close("ROBIN_SHUTDOWN")
 	}
+	s.stopWebLogin()
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {

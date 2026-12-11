@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,12 +39,20 @@ type managedOAuthFlow struct {
 	AcceptTerms     bool
 	Flow            *oauth.LoopbackFlow
 	CreatedAt       time.Time
+	Proxy           string // outbound proxy the new account will use; empty = global egress
+	// Mode says where the operator signs in: "manual" (the default, in their own browser, then they paste
+	// the callback address) or "browser" (in the server's browser shown in the console window).
+	// browser records the progress of a "browser" authorisation.
+	Mode    string
+	browser *browserRun
 
 	mu        sync.Mutex
 	Status    string // "pending" | "completed" | "failed"
 	Account   *store.PublicAccountView
 	ErrorCode string
 	ErrorMsg  string
+	// LoginReused 说明服务器浏览器启动时带上了 AIStudio2API 里同一个账号的登录状态（授权开始后不再变化）
+	LoginReused bool
 }
 
 func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
@@ -58,14 +67,20 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/console/models/rules", s.requireAdmin(s.handleAdminModelsRules))
 	mux.HandleFunc("/api/console/settings", s.requireAdmin(s.handleAdminSettings))
 	mux.HandleFunc("/api/console/proxy/test", s.requireAdmin(s.handleAdminProxyTest))
+	mux.HandleFunc("/api/console/egress/nodes", s.requireAdmin(s.handleEgressNodes))
+	mux.HandleFunc("/api/console/fingerprints", s.requireAdmin(s.handleFingerprints))
 	mux.HandleFunc("/api/console/logs", s.requireAdmin(s.handleAdminLogs))
 	mux.HandleFunc("/api/console/keys", s.requireAdmin(s.handleAdminKeys))
 	mux.HandleFunc("/api/console/keys/", s.requireAdmin(s.handleAdminKeyByID))
 
 	mux.HandleFunc("/api/console/accounts/refresh-all", s.requireAdmin(s.handleAdminRefreshAll))
 	mux.HandleFunc("/api/console/accounts/oauth/begin", s.requireAdmin(s.handleOAuthStart))
+	mux.HandleFunc("/api/console/accounts/oauth/browser/begin", s.requireAdmin(s.handleOAuthBrowserBegin))
+	mux.HandleFunc("/api/console/accounts/oauth/browser/", s.requireAdmin(s.handleOAuthBrowserFlow))
 	mux.HandleFunc("/api/console/accounts/oauth/", s.requireAdmin(s.handleOAuthFlowByID))
 	mux.HandleFunc("/api/console/accounts/", s.requireAdmin(s.handleAdminAccountByID))
+	mux.HandleFunc("/api/console/weblogin/begin", s.requireAdmin(s.handleWebLoginBegin))
+	mux.HandleFunc("/api/console/weblogin/", s.requireAdmin(s.handleWebLogin))
 }
 
 func (s *Server) getSession(r *http.Request) (*adminSession, bool) {
@@ -239,6 +254,9 @@ func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	cfg := s.Engine.Store.Settings()
 	pubAccs := s.Engine.Store.PublicAccounts()
+	for i := range pubAccs {
+		pubAccs[i].HasFingerprint = s.fingerprints.hasAccount(pubAccs[i].ID)
+	}
 	quotaEvents, abnormalCount := s.Engine.Store.QuotaEvents()
 
 	models := s.computeActiveModels(true)
@@ -431,7 +449,7 @@ func (s *Server) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 	resp, err := client.Do(req)
 	latencyMs := time.Since(start).Milliseconds()
 	if err != nil {
-		s.logWarn("Proxy", "出站代理测活失败 (%s): %v", targetProxy, err)
+		s.logWarn("Proxy", "出站代理测活失败 (%s): %v", proxy.MaskURL(targetProxy), err)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":         false,
 			"latency_ms": latencyMs,
@@ -448,6 +466,148 @@ func (s *Server) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 		"latency_ms":  latencyMs,
 		"target":      probeURL,
 	})
+}
+
+// probeEgress asks a public IP information service which network the client leaves through.
+// Only the fields useful to an operator are kept: address, location and owning network.
+// handleEgressNodes lists the exits offered by the host's node bridge, so the console can offer them for
+// selection instead of making the operator type proxy addresses. The list file is written by the operator and
+// holds names, loopback ports and probe results only: the proxy address is built here from the port, so the
+// file can never point an account at an arbitrary host.
+func (s *Server) handleEgressNodes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", http.MethodGet)
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": map[string]string{
+			"code": "METHOD_NOT_ALLOWED", "message": "只支持 GET",
+		}})
+		return
+	}
+	// Bounds keep a broken or bloated list file from costing the gateway memory or time.
+	const maxListBytes, maxNodes = 1 << 20, 200
+	type bridgeNode struct {
+		Name     string `json:"name"`
+		Port     int    `json:"port"`
+		Place    string `json:"place"`
+		Country  string `json:"country"`
+		GoogleOK bool   `json:"google_ok"`
+		Source   string `json:"source"`
+	}
+	nodes := make([]map[string]any, 0, 16)
+	available, updatedAt := false, ""
+	if s.EgressNodesFile != "" {
+		data, rerr := readSmallFile(s.EgressNodesFile, maxListBytes)
+		switch {
+		case rerr == nil:
+		case os.IsNotExist(rerr):
+			// The bridge has not written the list yet: the state before its first sync, not an error.
+		default:
+			s.logWarn("Egress", "出口节点清单读取失败: %v", rerr)
+		}
+		if rerr == nil {
+			// Entries are decoded one by one, so a single entry of the wrong shape cannot hide the whole list.
+			var doc struct {
+				UpdatedAt string            `json:"updated_at"`
+				Nodes     []json.RawMessage `json:"nodes"`
+			}
+			if jerr := json.Unmarshal(data, &doc); jerr != nil {
+				s.logWarn("Egress", "出口节点清单不是完整的 JSON（可能正在写入），本次按没有清单处理")
+			} else {
+				available, updatedAt = true, clipRunes(doc.UpdatedAt, 40)
+				dropped := 0
+				for _, raw := range doc.Nodes {
+					var n bridgeNode
+					if json.Unmarshal(raw, &n) != nil {
+						dropped++
+						continue
+					}
+					name := strings.TrimSpace(n.Name)
+					if n.Port < 1 || n.Port > 65535 || name == "" || strings.ContainsAny(name, "\r\n\t") {
+						dropped++
+						continue
+					}
+					if len(nodes) == maxNodes {
+						s.logWarn("Egress", "出口节点清单超过 %d 条，只把前 %d 条提供选择", maxNodes, maxNodes)
+						break
+					}
+					nodes = append(nodes, map[string]any{
+						"name":      clipRunes(name, 120),
+						"port":      n.Port,
+						"proxy":     fmt.Sprintf("http://127.0.0.1:%d", n.Port),
+						"place":     clipRunes(n.Place, 120),
+						"country":   clipRunes(n.Country, 8),
+						"google_ok": n.GoogleOK,
+						"source":    clipRunes(n.Source, 40),
+					})
+				}
+				if dropped > 0 {
+					s.logWarn("Egress", "出口节点清单里有 %d 条无法识别，已跳过", dropped)
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "available": available, "updated_at": updatedAt, "nodes": nodes,
+	})
+}
+
+// readSmallFile reads a file that is expected to be small and refuses one larger than limit bytes.
+func readSmallFile(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("file is larger than %d bytes", limit)
+	}
+	return data, nil
+}
+
+// clipRunes shortens text coming from an operator-written file before it is echoed to the console.
+func clipRunes(text string, limit int) string {
+	text = strings.TrimSpace(text)
+	if r := []rune(text); len(r) > limit {
+		return string(r[:limit])
+	}
+	return text
+}
+
+func (s *Server) probeEgress(ctx context.Context, client *http.Client) (map[string]any, int64, error) {
+	infoURL := s.EgressInfoURL
+	if infoURL == "" {
+		infoURL = "https://ipinfo.io/json"
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, infoURL, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	start := time.Now()
+	resp, err := client.Do(req)
+	latencyMs := time.Since(start).Milliseconds()
+	if err != nil {
+		return nil, latencyMs, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, latencyMs, fmt.Errorf("exit lookup returned HTTP %d", resp.StatusCode)
+	}
+	var raw map[string]any
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&raw); err != nil {
+		return nil, latencyMs, err
+	}
+	info := make(map[string]any, 8)
+	for _, k := range []string{"ip", "city", "region", "country", "country_name", "org", "timezone"} {
+		if v, ok := raw[k]; ok && v != nil && v != "" {
+			info[k] = v
+		}
+	}
+	return info, latencyMs, nil
 }
 
 func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
@@ -659,8 +819,21 @@ func (s *Server) refreshSingleAccount(ctx context.Context, accID, email string) 
 		s.logWarn("Accounts", "账号 %s 测活失败: %v", email, err)
 		return oauth.SubscriptionInfo{}, oauth.QuotaInfo{}, err
 	}
-	sub, subErr := s.Engine.RPC.FetchSubscription(ctx, tok)
-	quota, quotaErr := s.Engine.RPC.FetchUsageInfo(ctx, tok)
+	// Quota and tier are queried through the account's own proxy, like every other request of this account.
+	acc, ok := s.Engine.Store.GetAccount(accID)
+	if !ok {
+		return oauth.SubscriptionInfo{}, oauth.QuotaInfo{}, errors.New("store: account not found")
+	}
+	_, rpc, egErr := s.Engine.EgressFor(acc.Proxy)
+	if egErr != nil {
+		s.Engine.Store.RecordQuotaEvent(store.QuotaEvent{
+			AccountID: accID, Email: email, Tier: "unknown", Summary: "账号代理地址无效", Abnormal: true,
+		})
+		s.logWarn("Accounts", "账号 %s 测活失败: 账号代理地址无效", email)
+		return oauth.SubscriptionInfo{}, oauth.QuotaInfo{}, egErr
+	}
+	sub, subErr := rpc.FetchSubscription(ctx, tok)
+	quota, quotaErr := rpc.FetchUsageInfo(ctx, tok)
 	_, _ = s.Engine.Store.UpdateAccount(accID, func(a *store.AccountRecord) error {
 		if sub.Status != "" {
 			a.Subscription = sub
@@ -689,6 +862,78 @@ func (s *Server) refreshSingleAccount(ctx context.Context, accID, email string) 
 	return sub, quota, quotaErr
 }
 
+// startManagedFlow 创建一个手动粘贴回调的 PKCE 授权流程（不监听本地端口）；授权链接对应的凭据交换经 oauthClient
+func (s *Server) startManagedFlow(oauthClient *http.Client, forceConsent bool) (*oauth.LoopbackFlow, error) {
+	stCfg := s.Engine.Store.Settings()
+	flow, err := oauth.StartManualFlow(context.Background(), oauth.Config{
+		ClientID:     stCfg.OAuthClientID,
+		ClientSecret: stCfg.OAuthClientSecret,
+		ForceConsent: forceConsent,
+		Timeout:      15 * time.Minute,
+		TokenURL:     s.Engine.TokenURL,
+		UserInfoURL:  s.UserInfoURL,
+		HTTPClient:   oauthClient,
+	})
+	if err != nil {
+		s.logError("OAuth", "生成 Google PKCE 授权链接失败: %v", err)
+		return nil, err
+	}
+	return flow, nil
+}
+
+// writeOAuthStartError 写出创建授权流程失败的原因
+func (s *Server) writeOAuthStartError(w http.ResponseWriter, err error) {
+	code := "ROBIN_OAUTH_START_FAIL"
+	var fe *oauth.FlowError
+	if errors.As(err, &fe) {
+		code = fe.Code
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"code": code, "message": err.Error()}})
+}
+
+// registerFlow 登记一个授权会话，并清理超过 20 分钟的旧会话（它们的授权链接早已失效）
+func (s *Server) registerFlow(flow *oauth.LoopbackFlow, targetID string, acceptTerms bool, accountProxy string) *managedOAuthFlow {
+	mf := &managedOAuthFlow{
+		ID:              "flow_" + randHex(8),
+		TargetAccountID: targetID,
+		AcceptTerms:     acceptTerms,
+		Flow:            flow,
+		CreatedAt:       time.Now(),
+		Status:          "pending",
+		Proxy:           accountProxy,
+	}
+	s.flowMu.Lock()
+	// Evict stale flows older than 20 minutes
+	cutoff := time.Now().Add(-20 * time.Minute)
+	for k, existing := range s.flows {
+		if existing.CreatedAt.Before(cutoff) {
+			s.stopBrowserFlow(existing)
+			existing.Flow.Close("ROBIN_OAUTH_EXPIRED")
+			delete(s.flows, k)
+		}
+	}
+	s.flows[mf.ID] = mf
+	s.flowMu.Unlock()
+	return mf
+}
+
+// dropFlow 删除一个授权会话
+func (s *Server) dropFlow(mf *managedOAuthFlow) {
+	s.flowMu.Lock()
+	delete(s.flows, mf.ID)
+	s.flowMu.Unlock()
+}
+
+// stopBrowserFlow 结束服务器浏览器授权的浏览器会话（如果有）；远程窗口随后显示连接已断开
+func (s *Server) stopBrowserFlow(mf *managedOAuthFlow) {
+	mf.mu.Lock()
+	run := mf.browser
+	mf.mu.Unlock()
+	if run != nil {
+		run.stop()
+	}
+}
+
 func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
@@ -698,50 +943,64 @@ func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 		TargetAccountID string `json:"target_account_id"`
 		AcceptTerms     bool   `json:"accept_terms"`
 		ForceConsent    bool   `json:"force_consent"`
+		Proxy           string `json:"proxy"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
 
-	// 纯手动粘贴回调的 PKCE 授权流程，不监听本地端口。
-	stCfg := s.Engine.Store.Settings()
-	flow, err := oauth.StartManualFlow(context.Background(), oauth.Config{
-		ClientID:     stCfg.OAuthClientID,
-		ClientSecret: stCfg.OAuthClientSecret,
-		ForceConsent: body.ForceConsent || body.TargetAccountID != "",
-		Timeout:      15 * time.Minute,
-		TokenURL:     s.Engine.TokenURL,
-		UserInfoURL:  s.UserInfoURL,
-		HTTPClient:   s.Engine.HTTPClient,
-	})
-	if err != nil {
-		code := "ROBIN_OAUTH_START_FAIL"
-		var fe *oauth.FlowError
-		if errors.As(err, &fe) {
-			code = fe.Code
+	// The account's own proxy is checked before the operator starts the Google consent screen, so a wrong
+	// address is reported here instead of after the authorization.
+	accountProxy, perr := proxy.NormalizeURL(body.Proxy)
+	if perr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_ACCOUNT_PROXY_INVALID", "message": "账号代理地址无效：" + perr.Error()}})
+		return
+	}
+	targetID := strings.TrimSpace(body.TargetAccountID)
+	// When an existing account is re-authorised, the form shows the stored address with its password hidden.
+	// Sending that masked text back means "keep this account's exit" (same rule as the account edit form), so
+	// the stored address is used: the masked text must neither be used to connect nor be stored.
+	if targetID != "" && accountProxy != "" {
+		if existing, ok := s.Engine.Store.GetAccount(targetID); ok && accountProxy == proxy.MaskURL(existing.Proxy) {
+			accountProxy = existing.Proxy
 		}
-		s.logError("OAuth", "生成 Google PKCE 授权链接失败: %v", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"code": code, "message": err.Error()}})
+	}
+	oauthClient, _, err := s.Engine.EgressFor(accountProxy)
+	if err != nil {
+		writeTurnError(w, err)
+		return
+	}
+	if accountProxy != "" {
+		probeURL := s.ProxyTestURL
+		if probeURL == "" {
+			probeURL = "https://www.googleapis.com/generate_204"
+		}
+		probeCtx, cancelProbe := context.WithTimeout(r.Context(), 10*time.Second)
+		probeReq, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
+		var probeResp *http.Response
+		if probeReq != nil {
+			probeResp, err = oauthClient.Do(probeReq)
+		}
+		cancelProbe()
+		if probeResp != nil {
+			_ = probeResp.Body.Close()
+		}
+		if err != nil {
+			s.logWarn("Accounts", "账号代理不通 (%s): %v", proxy.MaskURL(accountProxy), err)
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{
+				"code":    "ROBIN_ACCOUNT_PROXY_UNREACHABLE",
+				"message": "账号代理连不上 Google，请先检查代理地址：" + err.Error(),
+			}})
+			return
+		}
+	}
+
+	// 纯手动粘贴回调的 PKCE 授权流程，不监听本地端口。
+	flow, err := s.startManagedFlow(oauthClient, body.ForceConsent || body.TargetAccountID != "")
+	if err != nil {
+		s.writeOAuthStartError(w, err)
 		return
 	}
 
-	mf := &managedOAuthFlow{
-		ID:              "flow_" + randHex(8),
-		TargetAccountID: strings.TrimSpace(body.TargetAccountID),
-		AcceptTerms:     body.AcceptTerms,
-		Flow:            flow,
-		CreatedAt:       time.Now(),
-		Status:          "pending",
-	}
-	s.flowMu.Lock()
-	// Evict stale flows older than 20 minutes
-	cutoff := time.Now().Add(-20 * time.Minute)
-	for k, existing := range s.flows {
-		if existing.CreatedAt.Before(cutoff) {
-			existing.Flow.Close("ROBIN_OAUTH_EXPIRED")
-			delete(s.flows, k)
-		}
-	}
-	s.flows[mf.ID] = mf
-	s.flowMu.Unlock()
+	mf := s.registerFlow(flow, targetID, body.AcceptTerms, accountProxy)
 
 	s.logInfo("OAuth", "已生成手动粘贴 Google PKCE 授权链接 (flow=%s, redirect=%s)", mf.ID, flow.RedirectURI)
 
@@ -755,9 +1014,15 @@ func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) finalizeOAuthTokens(ctx context.Context, mf *managedOAuthFlow, toks *oauth.TokenSet) (*store.PublicAccountView, string, error) {
+	// The whole onboarding of this account leaves through its own proxy, from the identity lookup onwards.
+	client, rpc, egErr := s.Engine.EgressFor(mf.Proxy)
+	if egErr != nil {
+		s.logError("OAuth", "账号代理地址无效 (flow=%s)", mf.ID)
+		return nil, engine.AccountProxyInvalidCode, errors.New("账号代理地址无效，请改正后重试")
+	}
 	ident, err := oauth.FetchAccountIdentity(ctx, oauth.Config{
 		UserInfoURL: s.UserInfoURL,
-		HTTPClient:  s.Engine.HTTPClient,
+		HTTPClient:  client,
 	}, toks.AccessToken)
 	if err != nil {
 		code := "ROBIN_IDENTITY_FETCH_FAIL"
@@ -778,11 +1043,11 @@ func (s *Server) finalizeOAuthTokens(ctx context.Context, mf *managedOAuthFlow, 
 
 	var termsInfo oauth.TermsInfo
 	if mf.AcceptTerms {
-		ti, _ := s.Engine.RPC.AcceptMainTerms(ctx, toks.AccessToken, "en")
+		ti, _ := rpc.AcceptMainTerms(ctx, toks.AccessToken, "en")
 		termsInfo = ti
 	}
-	subInfo, _ := s.Engine.RPC.FetchSubscription(ctx, toks.AccessToken)
-	quotaInfo, _ := s.Engine.RPC.FetchUsageInfo(ctx, toks.AccessToken)
+	subInfo, _ := rpc.FetchSubscription(ctx, toks.AccessToken)
+	quotaInfo, _ := rpc.FetchUsageInfo(ctx, toks.AccessToken)
 
 	saved, err := s.Engine.Store.UpsertAccount(&store.AccountRecord{
 		ID:           mf.TargetAccountID,
@@ -796,6 +1061,7 @@ func (s *Server) finalizeOAuthTokens(ctx context.Context, mf *managedOAuthFlow, 
 		Subscription: subInfo,
 		Terms:        termsInfo,
 		Quota:        quotaInfo,
+		Proxy:        mf.Proxy,
 	})
 	if err != nil {
 		s.logError("OAuth", "保存账号凭据失败: %v", err)
@@ -906,6 +1172,7 @@ func (s *Server) handleOAuthFlowByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodDelete {
+		s.stopBrowserFlow(mf)
 		mf.Flow.Close("ROBIN_OAUTH_CANCELLED")
 		s.flowMu.Lock()
 		delete(s.flows, flowID)
@@ -948,11 +1215,13 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 		var patch struct {
 			Label   *string `json:"label"`
 			Enabled *bool   `json:"enabled"`
+			Proxy   *string `json:"proxy"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&patch); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_PAYLOAD_NOT_JSON"}})
 			return
 		}
+		var proxyErr error
 		updated, err := s.Engine.Store.UpdateAccount(accID, func(a *store.AccountRecord) error {
 			if patch.Label != nil {
 				a.Label = strings.TrimSpace(*patch.Label)
@@ -960,16 +1229,35 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 			if patch.Enabled != nil {
 				a.Enabled = *patch.Enabled
 			}
+			if patch.Proxy != nil {
+				norm, nerr := proxy.NormalizeURL(*patch.Proxy)
+				if nerr != nil {
+					proxyErr = nerr
+					return nerr
+				}
+				// The edit form echoes the masked value when the operator left the address untouched.
+				if norm != proxy.MaskURL(a.Proxy) {
+					a.Proxy = norm
+				}
+			}
 			return nil
 		})
 		if err != nil {
+			if proxyErr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_ACCOUNT_PROXY_INVALID", "message": "账号代理地址无效：" + proxyErr.Error()}})
+				return
+			}
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_ACCOUNT_MISSING"}})
 			return
+		}
+		if patch.Proxy != nil {
+			// A changed exit invalidates conversation state that was created through the previous one.
+			s.Engine.PrefixCache.EvictByAccount(accID)
 		}
 		if patch.Enabled != nil && !*patch.Enabled {
 			s.Engine.PrefixCache.EvictByAccount(accID)
 		}
-		s.logInfo("Accounts", "更新账号 %s (label=%s, enabled=%v)", updated.Email, updated.Label, updated.Enabled)
+		s.logInfo("Accounts", "更新账号 %s (label=%s, enabled=%v, proxy=%s)", updated.Email, updated.Label, updated.Enabled, proxy.MaskURL(updated.Proxy))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
 	case action == "" && r.Method == http.MethodDelete:
@@ -981,6 +1269,7 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 		if s.Engine.Uploader != nil && s.Engine.Uploader.Cache != nil {
 			s.Engine.Uploader.Cache.DeleteScope(accID)
 		}
+		s.fingerprints.removeAccount(accID)
 		s.logInfo("Accounts", "已移除账号 %s", accID)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
@@ -998,12 +1287,22 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 		})
 
 	case action == "terms" && r.Method == http.MethodPost:
+		acc, ok := s.Engine.Store.GetAccount(accID)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_ACCOUNT_MISSING"}})
+			return
+		}
+		_, rpc, err := s.Engine.EgressFor(acc.Proxy)
+		if err != nil {
+			writeTurnError(w, err)
+			return
+		}
 		tok, err := s.Engine.EnsureValidAccessToken(r.Context(), accID)
 		if err != nil {
 			writeTurnError(w, err)
 			return
 		}
-		ti, err := s.Engine.RPC.AcceptMainTerms(r.Context(), tok, "en")
+		ti, err := rpc.AcceptMainTerms(r.Context(), tok, "en")
 		_, _ = s.Engine.Store.UpdateAccount(accID, func(a *store.AccountRecord) error {
 			a.Terms = ti
 			return nil
@@ -1015,6 +1314,32 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 		}
 		s.logInfo("Terms", "账号 %s 已确认 Gemini 主服务条款 (v%d)", accID, ti.Version)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "terms": ti})
+
+	case action == "egress" && r.Method == http.MethodPost:
+		// Reports where this account's traffic leaves the network (the account proxy, or the global egress).
+		acc, ok := s.Engine.Store.GetAccount(accID)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_ACCOUNT_MISSING"}})
+			return
+		}
+		client, _, err := s.Engine.EgressFor(acc.Proxy)
+		if err != nil {
+			writeTurnError(w, err)
+			return
+		}
+		info, latencyMs, err := s.probeEgress(r.Context(), client)
+		if err != nil {
+			s.logWarn("Accounts", "账号 %s 出口探测失败 (proxy=%s): %v", accID, proxy.MaskURL(acc.Proxy), err)
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "proxy": proxy.MaskURL(acc.Proxy), "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"proxy":      proxy.MaskURL(acc.Proxy),
+			"has_proxy":  strings.TrimSpace(acc.Proxy) != "",
+			"latency_ms": latencyMs,
+			"exit":       info,
+		})
 
 	case action == "test" && r.Method == http.MethodPost:
 		var body struct {
