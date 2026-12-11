@@ -201,6 +201,8 @@
 
   function showAuth(needsSetup) {
     clearInterval(logTimer);
+    // The remote browser window belongs to a signed-in console; without a session it is closed.
+    if (browserViewer) { const viewer = browserViewer; browserViewer = null; viewer.close(); }
     $('authView').hidden = false;
     $('authView').style.display = 'grid';
     $('appView').hidden = true;
@@ -231,6 +233,7 @@
         refreshLogs();
       }
     }, 3000);
+    loadFingerprints();
   }
 
   // First-Run Setup & Login
@@ -278,6 +281,10 @@
   };
 
   async function doLogout() {
+    // An authorisation that is being watched ends with the session: cancel it first, while the request can
+    // still be accepted.
+    if (activeFlowId) { const fid = activeFlowId; activeFlowId = null; await cancelBrowserFlow(fid); }
+    if (browserViewer) { const viewer = browserViewer; browserViewer = null; viewer.close(); }
     try { await api('/api/console/auth/logout', { method: 'POST' }); } catch {}
     csrfToken = '';
     showAuth(false);
@@ -625,12 +632,15 @@
 
           <div class="acc-meta-line">
             <span>备注：<strong>${escapeHtml(acc.label || '未设置')}</strong> · ${termsShort}</span>
+            <span>出口：<strong>${acc.has_proxy ? '账号独立代理' : '全局出口'}</strong>${acc.has_proxy && acc.proxy ? ' <span class="acc-proxy-addr" title="' + escapeHtml(acc.proxy) + '">' + escapeHtml(acc.proxy) + '</span>' : ''}</span>
             <span>请求：<strong>${reqCnt}</strong> · 错误：<strong>${errCnt}</strong></span>
           </div>
 
           <div class="acc-actions">
             <button class="btn-mini-accent" data-act="refresh" type="button">刷新额度</button>
             <button class="btn-mini-outline" data-act="detail" type="button">额度详情</button>
+            <button class="btn-mini-outline" data-act="egress" type="button">查看出口</button>
+            <button class="btn-mini-outline" data-act="proxy" type="button">设置代理</button>
             <button class="btn-mini-outline" data-act="toggle" type="button">${acc.enabled ? '停用' : '启用'}</button>
             <button class="btn-mini-badge" data-act="delete" type="button">删除</button>
           </div>
@@ -653,6 +663,43 @@
           showToast('刷新失败：' + err.message);
           btn.disabled = false;
           btn.textContent = '刷新额度';
+        }
+      };
+
+      card.querySelector('[data-act="egress"]').onclick = async (e) => {
+        e.stopPropagation();
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = '查询中...';
+        try {
+          const res = await api('/api/console/accounts/' + encodeURIComponent(acc.id) + '/egress', { method: 'POST' });
+          const ex = res.exit || {};
+          const place = [ex.city, ex.region, ex.country_name || ex.country].filter(Boolean).join(', ');
+          showToast(`出口：${ex.ip || '未知'}${place ? ' · ' + place : ''}${ex.org ? ' · ' + ex.org : ''}`);
+        } catch (err) {
+          showToast('出口查询失败：' + err.message);
+        }
+        btn.disabled = false;
+        btn.textContent = '查看出口';
+      };
+
+      card.querySelector('[data-act="proxy"]').onclick = async (e) => {
+        e.stopPropagation();
+        const next = prompt(
+          '设置「' + (acc.email || acc.id) + '」的账号代理地址。\n留空：使用全局出口。\n支持 http:// https:// socks5:// ，可以带用户名和密码。',
+          acc.proxy || ''
+        );
+        if (next === null) return;
+        const value = next.trim();
+        try {
+          await api('/api/console/accounts/' + encodeURIComponent(acc.id), {
+            method: 'PATCH',
+            body: JSON.stringify({ proxy: value }),
+          });
+          showToast(value ? '账号代理已保存' : '已改为使用全局出口');
+          await refreshOverview();
+        } catch (err) {
+          showToast('保存失败：' + err.message);
         }
       };
 
@@ -1128,36 +1175,167 @@
   };
 
   // 手动粘贴回调完成 Google 账号授权
-  async function startOAuthFlow(targetAccountId = '') {
+  let oauthTargetId = '';
+  // Bumped every time the dialog opens, so an answer that arrives for a previous dialog is dropped.
+  let oauthDialogSeq = 0;
+  // Exits offered by the host's node bridge (one loopback port per exit); choosing one fills the proxy field.
+  let egressNodesCache = null;
+  let egressNodesReq = 0;
+  const OAUTH_PROXY_HINT = $('oauthProxyInput').placeholder;
+  // The node list follows the proxy field: a typed address that is not one of the listed exits shows the placeholder.
+  function syncNodeSelect() {
+    const sel = $('oauthNodeSelect');
+    if (!sel || sel.hidden) return;
+    const current = $('oauthProxyInput').value.trim();
+    let found = false;
+    for (const option of sel.options) { if (option.value && option.value === current) found = true; }
+    sel.value = found ? current : '';
+  }
+  function fillNodeSelect(nodes, message) {
+    const sel = $('oauthNodeSelect');
+    if (!sel) return;
+    sel.textContent = '';
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = message;
+    sel.appendChild(placeholder);
+    nodes.forEach((node) => {
+      // The address is built here from the port; a "proxy" field in the answer is not trusted.
+      const port = Number(node && node.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return;
+      const address = 'http://127.0.0.1:' + port;
+      const option = document.createElement('option');
+      option.value = address;
+      const name = (node.name && String(node.name)) || ('端口 ' + port);
+      const place = node.place || node.country || '';
+      option.textContent = name + (place ? ' · ' + place : '') + ' · 端口 ' + port
+        + (node.google_ok ? '' : ' · 出口不通');
+      option.disabled = !node.google_ok;
+      sel.appendChild(option);
+    });
+    sel.hidden = nodes.length === 0;
+    if (!sel.hidden) syncNodeSelect();
+  }
+  async function loadEgressNodes() {
+    const sel = $('oauthNodeSelect');
+    if (!sel) return;
+    if (egressNodesCache && Date.now() - egressNodesCache.at < egressNodesCache.ttl) {
+      fillNodeSelect(egressNodesCache.nodes, egressNodesCache.message);
+      return;
+    }
+    // The previous list may be stale (the bridge can assign ports again): hide it until the new list is in.
+    const req = ++egressNodesReq;
+    sel.hidden = true;
+    try {
+      const res = await api('/api/console/egress/nodes');
+      if (req !== egressNodesReq) return;
+      const nodes = (res && Array.isArray(res.nodes)) ? res.nodes : [];
+      egressNodesCache = {
+        at: Date.now(), ttl: 60000, nodes,
+        message: nodes.length ? '选择出口节点（也可以在下面手动填写）' : '没有可选的出口节点，请在下面手动填写',
+      };
+      fillNodeSelect(nodes, egressNodesCache.message);
+    } catch (err) {
+      if (req !== egressNodesReq) return;
+      if (err && err.status === 401) { checkAuth(); return; }
+      // A failed request is not kept as "no nodes": it is tried again the next time the dialog opens.
+      egressNodesCache = { at: Date.now(), ttl: 5000, nodes: [], message: '' };
+      sel.textContent = '';
+      sel.hidden = true;
+    }
+  }
+  function startOAuthFlow(targetAccountId = '') {
+    oauthDialogSeq++;
+    oauthTargetId = targetAccountId;
     activeFlowId = null;
+    const target = targetAccountId ? (overview.accounts || []).find((a) => a.id === targetAccountId) : null;
+    // Re-authorising an account that has its own exit keeps that exit when the field is left as shown or emptied.
+    const keepsExit = Boolean(target && target.proxy);
     $('oauthTicketTitle').textContent = targetAccountId ? '重新授权 Google 账号' : 'Google 账号授权';
-    $('oauthTicketStatus').textContent = '正在生成 Google 授权链接...';
-    $('oauthAuthUrlDisplay').textContent = '生成中...';
+    $('oauthTicketStatus').textContent = keepsExit
+      ? '步骤 1：这个账号继续使用它现在的出口（下面显示的是打码后的地址，原样保留即可）。要换出口，就选一个节点或填一个新的地址，然后生成授权链接。'
+      : '步骤 1：先确认这个账号的出口，再生成授权链接。账号代理留空时使用全局出口。';
+    // The stored address is shown with its password hidden; sending it back unchanged keeps the stored one
+    // (the server recognises its own masked form when an existing account is re-authorised).
+    $('oauthProxyInput').value = (target && target.proxy) || '';
+    $('oauthProxyInput').placeholder = keepsExit
+      ? '留空 = 保持这个账号现在的出口（要改回全局出口，请在这个账号的「设置代理」里留空保存）；填写后这个账号的登录和所有请求都从该代理出去'
+      : OAUTH_PROXY_HINT;
+    $('oauthProxyErr').hidden = true;
+    // Every dialog starts from the default: reuse the AIStudio2API login state when the chosen fingerprint has it.
+    $('oauthLoginReuseCheck').checked = true;
+    $('btnOAuthBegin').disabled = false;
+    $('btnOAuthBegin').textContent = '生成授权链接';
+    const browserErr = $('oauthBrowserErr');
+    if (browserErr) browserErr.hidden = true;
+    // 每次打开弹窗，打开网页那里的网址和错误提示都从头开始（留空 = X 的注册页）。
+    const webUrl = $('webLoginUrlInput');
+    if (webUrl) webUrl.value = '';
+    const webErr = $('webLoginErr');
+    if (webErr) webErr.hidden = true;
+    loadFingerprints();
+    $('oauthAuthUrlDisplay').textContent = '尚未生成，请先点击上方「生成授权链接」';
     $('oauthOpenLink').href = '#';
     $('oauthCallbackInput').value = '';
     $('oauthCallbackErr').hidden = true;
+    const nodeSelect = $('oauthNodeSelect');
+    if (nodeSelect) {
+      nodeSelect.value = '';
+      loadEgressNodes();
+    }
     $('oauthTicketDialog').showModal();
+  }
+  if ($('oauthNodeSelect')) {
+    // Choosing an exit fills the proxy field with that exit's loopback address; the placeholder clears the field.
+    $('oauthNodeSelect').onchange = () => { $('oauthProxyInput').value = $('oauthNodeSelect').value; };
+    $('oauthProxyInput').addEventListener('input', syncNodeSelect);
+  }
 
+  // The authorization link is created only after the account's exit is known, so the OAuth exchange
+  // itself already leaves through that exit.
+  async function beginOAuthFlow() {
+    const seq = oauthDialogSeq;
+    const proxyValue = $('oauthProxyInput').value.trim();
+    $('oauthProxyErr').hidden = true;
+    $('btnOAuthBegin').disabled = true;
+    $('btnOAuthBegin').textContent = '正在生成...';
     try {
       const data = await api('/api/console/accounts/oauth/begin', {
         method: 'POST',
         body: JSON.stringify({
-          target_account_id: targetAccountId,
+          target_account_id: oauthTargetId,
           accept_terms: $('oauthAcceptTermsCheck').checked,
+          proxy: proxyValue,
         }),
       });
+      if (seq !== oauthDialogSeq) {   // the dialog was cancelled while the link was being created
+        if (data && data.flow_id) api('/api/console/accounts/oauth/' + encodeURIComponent(data.flow_id), { method: 'DELETE' }).catch(() => {});
+        return;
+      }
       activeFlowId = data.flow_id;
       $('oauthAuthUrlDisplay').textContent = data.authorization_url;
       $('oauthOpenLink').href = data.authorization_url;
-      $('oauthTicketStatus').textContent = '步骤 1：点击下方「打开授权页 ↗」在浏览器登录 Google（跳转至本地地址提示无法访问属正常现象，直接复制地址栏粘贴到步骤 2 即可）。';
+      const keepsExit = !proxyValue && oauthTargetId
+        && Boolean(((overview.accounts || []).find((a) => a.id === oauthTargetId) || {}).proxy);
+      $('oauthTicketStatus').textContent = (proxyValue || keepsExit)
+        ? '步骤 2：点击下方「打开授权页 ↗」在浏览器登录 Google（跳转至本地地址提示无法访问属正常现象，直接复制地址栏粘贴到步骤 3 即可）。这个账号将通过它的账号代理访问 Google。'
+        : '步骤 2：点击下方「打开授权页 ↗」在浏览器登录 Google（跳转至本地地址提示无法访问属正常现象，直接复制地址栏粘贴到步骤 3 即可）。';
       if (window.innerWidth > 768 && !window.RobinAndroid) {
         $('oauthCallbackInput').focus();
       }
     } catch (err) {
-      $('oauthTicketStatus').textContent = '启动授权失败: ' + err.message;
-      $('oauthAuthUrlDisplay').textContent = '生成失败，请刷新或重试';
+      if (seq !== oauthDialogSeq) return;
+      const box = $('oauthProxyErr');
+      box.textContent = (err.code === 'ROBIN_ACCOUNT_PROXY_UNREACHABLE' || err.code === 'ROBIN_ACCOUNT_PROXY_INVALID')
+        ? '账号代理不可用，请改正后重新生成：' + err.message
+        : '启动授权失败: ' + err.message;
+      box.hidden = false;
+      $('oauthAuthUrlDisplay').textContent = '生成失败，请检查账号代理后重试';
     }
+    $('btnOAuthBegin').disabled = false;
+    $('btnOAuthBegin').textContent = '重新生成授权链接';
   }
+  $('btnOAuthBegin').onclick = () => beginOAuthFlow();
 
   $('btnStartOAuthMain').onclick = () => startOAuthFlow('');
   $('btnNewOAuthPanel').onclick = () => startOAuthFlow('');
@@ -1220,6 +1398,8 @@
     if (e.key === 'Enter') { e.preventDefault(); submitManualCallback(); }
   };
   async function cancelOAuthDialog() {
+    // From here on an answer to a start request that is still in flight is outdated; its flow is cancelled when it arrives.
+    oauthDialogSeq++;
     if (activeFlowId) {
       const fid = activeFlowId;
       activeFlowId = null;
@@ -1227,8 +1407,366 @@
     }
     $('oauthTicketDialog').close();
   }
+  // The Escape key closes the dialog the same way as its cancel button.
+  $('oauthTicketDialog').addEventListener('cancel', (event) => { event.preventDefault(); cancelOAuthDialog(); });
   $('btnCancelOAuth').onclick = cancelOAuthDialog;
   if ($('btnOAuthDialogX')) $('btnOAuthDialogX').onclick = cancelOAuthDialog;
+
+  // 在服务器上的浏览器里完成授权：那个浏览器使用选定的指纹（可以就是 AIStudio2API 为同一个 Google 账号
+  // 保存的那一套）和这个账号的出口，页面跳到回调地址后自动完成，不用再复制粘贴地址。
+  let fingerprintsCache = null;
+  let browserViewer = null;
+  function fingerprintOptions() {
+    return (fingerprintsCache && Array.isArray(fingerprintsCache.ais)) ? fingerprintsCache.ais : [];
+  }
+  function fillFingerprintSelect() {
+    const sel = $('oauthFingerprintSelect');
+    if (!sel) return;
+    sel.textContent = '';
+    const target = oauthTargetId ? (overview.accounts || []).find((a) => a.id === oauthTargetId) : null;
+    const mine = Boolean(target && target.has_fingerprint);
+    if (mine) {
+      const option = document.createElement('option');
+      option.value = JSON.stringify({ source: 'account' });
+      option.textContent = '继续使用这个账号上一次授权时的指纹';
+      sel.appendChild(option);
+      // Re-authorising an account: the fingerprint it used last time is taken from AIStudio2API when that copy has
+      // a login state (it is the same fingerprint), so the account starts signed in; otherwise its own copy is used.
+      const last = fingerprintOptions().find((item) => item.used_by === oauthTargetId && item.login_state);
+      sel.value = last ? JSON.stringify({ source: 'ais', name: last.name }) : JSON.stringify({ source: 'account' });
+    }
+    fingerprintOptions().forEach((item) => {
+      const option = document.createElement('option');
+      option.value = JSON.stringify({ source: 'ais', name: item.name });
+      option.textContent = 'AIStudio2API 里 ' + item.name + ' 的指纹'
+        + (item.login_state ? '（带登录状态）' : '')
+        + (item.used_by && item.used_by === oauthTargetId ? '（这个账号上一次授权用的就是它）' : '');
+      sel.appendChild(option);
+    });
+    if (!mine) {
+      const option = document.createElement('option');
+      option.value = JSON.stringify({ source: 'new' });
+      const any = fingerprintOptions().length > 0;
+      option.textContent = any ? '为这个账号新建一套指纹（和 AIStudio2API 里的不一样）' : '为这个账号新建一套指纹';
+      sel.appendChild(option);
+      // A new account starts with the first fingerprint from AIStudio2API that no account here uses yet.
+      const unused = fingerprintOptions().find((item) => !item.used_by);
+      sel.value = unused ? JSON.stringify({ source: 'ais', name: unused.name }) : JSON.stringify({ source: 'new' });
+    }
+    updateLoginReuse();
+  }
+  // 选中的 AIStudio2API 指纹带着同一个账号的登录状态时，可以把它带进服务器浏览器：Google 应当已经认得这个账号。
+  function pickedFingerprint() {
+    try { return JSON.parse($('oauthFingerprintSelect').value) || {}; } catch { return {}; }
+  }
+  function updateLoginReuse() {
+    const box = $('oauthLoginReuseBox');
+    const hint = $('oauthBrowserHint');
+    if (!box || !hint) return;
+    const picked = pickedFingerprint();
+    const item = fingerprintOptions().find((entry) => entry.name === picked.name);
+    const reuse = picked.source === 'ais' && Boolean(item && item.login_state);
+    box.hidden = !reuse;
+    if (reuse) {
+      const exit = item.login_exit
+        ? 'AIStudio2API 里这个账号的出口是 ' + item.login_exit + '，第 1 步请选同一个。'
+        : 'AIStudio2API 里这个账号没有单独设置出口（用的是那边公共的出口），第 1 步请选和那边一致的出口。';
+      hint.textContent = exit + ($('oauthLoginReuseCheck').checked
+        ? '授权时会带上它在 AIStudio2API 里的登录状态，一般只需点「同意」；如果仍然出现登录页，直接输入账号密码即可。'
+        : '已取消勾选：授权时不带 AIStudio2API 里的登录状态，需要在窗口里重新登录。');
+    } else if (fingerprintOptions().length) {
+      hint.textContent = '同一个 Google 账号在两边用同一套指纹时，先在 AIStudio2API 里添加它，这里最多两分钟后就能选到它的指纹。';
+    } else {
+      hint.textContent = '还没有从 AIStudio2API 同步过来的指纹：同一个 Google 账号在两边使用时，先在 AIStudio2API 里用浏览器登录添加它。';
+    }
+  }
+  async function loadFingerprints() {
+    const seq = oauthDialogSeq;
+    const button = $('btnOAuthBrowser');
+    const box = $('oauthBrowserBox');
+    const webBox = $('webLoginBox');
+    try {
+      const res = await api('/api/console/fingerprints');
+      if (seq !== oauthDialogSeq) return;
+      fingerprintsCache = res && typeof res === 'object' ? res : { ais: [] };
+      const ready = Boolean(res && res.browser && res.browser.ready);
+      if (button) button.hidden = !ready;
+      if (box) box.hidden = !ready;
+      if (webBox) webBox.hidden = !ready;
+      if (ready) fillFingerprintSelect();
+      resumeBrowserFlow(res && res.running);
+      resumeWebLogin(res && res.web);
+    } catch (err) {
+      if (seq !== oauthDialogSeq) return;
+      if (err && err.status === 401) { checkAuth(); return; }
+      if (button) button.hidden = true;
+      if (box) box.hidden = true;
+      if (webBox) webBox.hidden = true;
+    }
+  }
+  function browserViewURL(flowId) {
+    return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host
+      + '/api/console/accounts/oauth/browser/' + encodeURIComponent(flowId) + '/view';
+  }
+  // A running authorisation outlives the page: after a refresh or a reopened tab its window is opened again.
+  // The id of a window the operator closed just before is kept for this tab only, so it is not reopened.
+  const CLOSED_WINDOW_KEY = 'robin.browser.closed';
+  function attachBrowserFlow(flowId, seq) {
+    activeFlowId = flowId;
+    // The dialog uses the whole screen; the remote window is shown instead of it.
+    if ($('oauthTicketDialog').open) $('oauthTicketDialog').close();
+    browserViewer = window.RobinViewer.open({
+      title: 'Google 账号授权（服务器上的浏览器）',
+      url: browserViewURL(flowId),
+      onStatus: (status, error) => {
+        if (seq !== oauthDialogSeq) return;
+        if (status === 'done' || status === 'failed') return;   // reported by pollBrowserFlow
+        const node = $('oauthTicketStatus');
+        if (node && error) node.textContent = error;
+      },
+      onClose: () => {
+        browserViewer = null;
+        // Closing the window cancels an authorisation that has not finished yet.
+        if (activeFlowId === flowId) {
+          activeFlowId = null;
+          try { sessionStorage.setItem(CLOSED_WINDOW_KEY, flowId); } catch {}
+          cancelBrowserFlow(flowId);
+        }
+      },
+    });
+    pollBrowserFlow(flowId, seq);
+  }
+  function resumeBrowserFlow(running) {
+    if (!running || !running.flow_id) {
+      try { sessionStorage.removeItem(CLOSED_WINDOW_KEY); } catch {}
+      return;
+    }
+    if (browserViewer || activeFlowId === running.flowId) return;
+    let closedBeforeReload = false;
+    try { closedBeforeReload = sessionStorage.getItem(CLOSED_WINDOW_KEY) === running.flow_id; } catch {}
+    if (closedBeforeReload) return;
+    attachBrowserFlow(running.flow_id, oauthDialogSeq);
+    showToast('有一个授权还没有结束，已重新打开它的窗口；不需要它就点「关闭」');
+  }
+  async function cancelBrowserFlow(flowId) {
+    try { await api('/api/console/accounts/oauth/browser/' + encodeURIComponent(flowId), { method: 'DELETE' }); } catch {}
+  }
+  // pollBrowserFlow follows the authorisation on the server and reports how it ended.
+  async function pollBrowserFlow(flowId, seq) {
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      if (seq !== oauthDialogSeq) return;
+      let res;
+      try {
+        res = await api('/api/console/accounts/oauth/browser/' + encodeURIComponent(flowId));
+      } catch (err) {
+        if (err && err.status === 401) { checkAuth(); return; }
+        if (err && err.status === 404) {
+          // The authorisation is gone on the server (the service was restarted, or it expired): stop following it.
+          activeFlowId = null;
+          if (browserViewer) { const viewer = browserViewer; browserViewer = null; viewer.close(); }
+          showToast('这个授权窗口已经结束（服务重启或授权超时），请重新开始');
+          return;
+        }
+        continue;   // a failed poll is retried; the flow itself ends on the server after its timeout
+      }
+      if (seq !== oauthDialogSeq) return;
+      if (res.status === 'done') {
+        activeFlowId = null;
+        if (browserViewer) { const viewer = browserViewer; browserViewer = null; viewer.close(); }
+        showToast('Google 账号授权成功: ' + ((res.account && res.account.email) || ''));
+        await refreshOverview();
+        return;
+      }
+      if (res.status === 'failed') {
+        const error = res.error || {};
+        showToast('服务器浏览器里的授权没有完成：' + (error.message || '请重试'));
+        // The window stays open so the operator can read what happened; closing it discards the flow.
+        return;
+      }
+    }
+  }
+  async function beginBrowserOAuth() {
+    const seq = oauthDialogSeq;
+    const box = $('oauthBrowserErr');
+    box.hidden = true;
+    const button = $('btnOAuthBrowser');
+    button.disabled = true;
+    const label = button.textContent;
+    button.textContent = '正在启动...';
+    let picked = { source: 'new' };
+    try { picked = JSON.parse($('oauthFingerprintSelect').value) || picked; } catch {}
+    const reuseBox = $('oauthLoginReuseBox');
+    const reuseLogin = Boolean(reuseBox && !reuseBox.hidden && $('oauthLoginReuseCheck').checked);
+    try {
+      const data = await api('/api/console/accounts/oauth/browser/begin', {
+        method: 'POST',
+        body: JSON.stringify({
+          target_account_id: oauthTargetId,
+          accept_terms: $('oauthAcceptTermsCheck').checked,
+          proxy: $('oauthProxyInput').value.trim(),
+          fingerprint: picked,
+          reuse_login: reuseLogin,
+        }),
+      });
+      if (seq !== oauthDialogSeq) {   // cancelled while the browser was being started
+        cancelBrowserFlow(data.flow_id);
+        return;
+      }
+      attachBrowserFlow(data.flow_id, seq);
+      if (data.login_reused) showToast('已带上 AIStudio2API 的登录状态，一般只需点「同意」');
+    } catch (err) {
+      if (seq !== oauthDialogSeq) return;
+      box.textContent = (err.code === 'ROBIN_ACCOUNT_PROXY_UNREACHABLE' || err.code === 'ROBIN_ACCOUNT_PROXY_INVALID')
+        ? '账号代理不可用，请改正后重试：' + err.message
+        : '启动失败：' + err.message;
+      box.hidden = false;
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+  if ($('btnOAuthBrowser')) $('btnOAuthBrowser').onclick = () => beginBrowserOAuth();
+
+  // 在服务器浏览器里打开别的网站（例如用 Google 账号注册 X）：浏览器带上上面选的出口、指纹和登录状态，
+  // 所以网站看到的设备和网络与 AIStudio2API 里相同。操作者在窗口里完成注册或登录后点「保存登录状态」，
+  // 服务器把这个网站的登录状态存下来；直接关闭窗口则什么都不保存。
+  const WEB_LOGIN_DEFAULT_URL = 'https://x.com/i/flow/signup';
+  let webLoginViewer = null;
+  let activeWebLoginId = null;
+  // The id of a window the operator closed just before is kept for this tab only, so it is not reopened.
+  const WEB_LOGIN_CLOSED_KEY = 'robin.weblogin.closed';
+  function webLoginViewURL(id) {
+    return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host
+      + '/api/console/weblogin/' + encodeURIComponent(id) + '/view';
+  }
+  function closeWebLoginViewer() {
+    if (!webLoginViewer) return;
+    const viewer = webLoginViewer;
+    webLoginViewer = null;
+    viewer.close();
+  }
+  async function saveWebLogin(id) {
+    try {
+      await api('/api/console/weblogin/' + encodeURIComponent(id) + '/save', { method: 'POST', body: '{}' });
+    } catch (err) {
+      showToast('保存没有开始：' + (err.message || '请重新打开'));
+    }
+  }
+  function attachWebLogin(id) {
+    activeWebLoginId = id;
+    // The dialog uses the whole screen; the remote window is shown instead of it.
+    if ($('oauthTicketDialog').open) $('oauthTicketDialog').close();
+    webLoginViewer = window.RobinViewer.open({
+      title: '服务器上的浏览器（完成后点「保存登录状态」）',
+      url: webLoginViewURL(id),
+      actions: [{ label: '保存登录状态', onClick: () => saveWebLogin(id) }],
+      onClose: () => {
+        webLoginViewer = null;
+        // Closing the window ends this opening; a login state that was not saved is not kept.
+        if (activeWebLoginId === id) {
+          activeWebLoginId = null;
+          try { sessionStorage.setItem(WEB_LOGIN_CLOSED_KEY, id); } catch {}
+          api('/api/console/weblogin/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
+        }
+      },
+    });
+    pollWebLogin(id);
+  }
+  // pollWebLogin follows the opening on the server and reports how it ended.
+  async function pollWebLogin(id) {
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      if (activeWebLoginId !== id) return;
+      let res;
+      try {
+        res = await api('/api/console/weblogin/' + encodeURIComponent(id));
+      } catch (err) {
+        if (err && err.status === 401) { checkAuth(); return; }
+        if (err && err.status === 404) {
+          // The opening is gone on the server (the service was restarted, or it timed out): stop following it.
+          activeWebLoginId = null;
+          closeWebLoginViewer();
+          showToast('这个窗口已经结束（服务重启或超时），请重新打开');
+          return;
+        }
+        continue;   // a failed poll is retried; the opening itself ends on the server after its timeout
+      }
+      if (activeWebLoginId !== id) return;
+      if (res.status === 'done') {
+        activeWebLoginId = null;
+        closeWebLoginViewer();
+        showToast('登录状态已保存：' + (res.saved_to || '') + '（' + (res.cookies || 0) + ' 个 Cookie）');
+        return;
+      }
+      if (res.status === 'failed') {
+        const error = res.error || {};
+        showToast('这个窗口没有完成：' + (error.message || res.message || '请重新打开'));
+        // The window stays open so the operator can read what happened; closing it ends the opening.
+        return;
+      }
+    }
+  }
+  function resumeWebLogin(running) {
+    let id = running && running.id;
+    if (!id) {
+      try { sessionStorage.removeItem(WEB_LOGIN_CLOSED_KEY); } catch {}
+      return;
+    }
+    if (webLoginViewer || activeWebLoginId === id) return;
+    let closedBeforeReload = false;
+    try { closedBeforeReload = sessionStorage.getItem(WEB_LOGIN_CLOSED_KEY) === id; } catch {}
+    if (closedBeforeReload) return;
+    attachWebLogin(id);
+    showToast('有一个打开的窗口还没有结束，已重新打开它；不需要它就点「关闭」');
+  }
+  async function beginWebLogin() {
+    const seq = oauthDialogSeq;
+    const box = $('webLoginErr');
+    const button = $('btnWebLoginOpen');
+    box.hidden = true;
+    let picked = { source: 'new' };
+    try { picked = JSON.parse($('oauthFingerprintSelect').value) || picked; } catch {}
+    const reuseBox = $('oauthLoginReuseBox');
+    const reuseLogin = Boolean(reuseBox && !reuseBox.hidden && $('oauthLoginReuseCheck').checked);
+    button.disabled = true;
+    const label = button.textContent;
+    button.textContent = '正在启动...';
+    try {
+      const data = await api('/api/console/weblogin/begin', {
+        method: 'POST',
+        body: JSON.stringify({
+          url: $('webLoginUrlInput').value.trim() || WEB_LOGIN_DEFAULT_URL,
+          target_account_id: oauthTargetId,
+          proxy: $('oauthProxyInput').value.trim(),
+          fingerprint: picked,
+          reuse_login: reuseLogin,
+        }),
+      });
+      if (seq !== oauthDialogSeq) {   // the dialog was cancelled while the browser was being started
+        api('/api/console/weblogin/' + encodeURIComponent(data.id), { method: 'DELETE' }).catch(() => {});
+        return;
+      }
+      attachWebLogin(data.id);
+      if (data.login_reused) showToast('已带上 AIStudio2API 的登录状态');
+    } catch (err) {
+      if (seq !== oauthDialogSeq) return;
+      box.textContent = (err.code === 'ROBIN_ACCOUNT_PROXY_UNREACHABLE' || err.code === 'ROBIN_ACCOUNT_PROXY_INVALID')
+        ? '出口不可用，请改正后重试：' + err.message
+        : '启动失败：' + err.message;
+      box.hidden = false;
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+  if ($('btnWebLoginOpen')) $('btnWebLoginOpen').onclick = () => beginWebLogin();
+  if ($('webLoginUrlInput')) $('webLoginUrlInput').onkeydown = (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); beginWebLogin(); }
+  };
+  if ($('oauthFingerprintSelect')) $('oauthFingerprintSelect').onchange = updateLoginReuse;
+  // The hint below the checkbox says what will happen, so it follows the checkbox as well as the chosen fingerprint.
+  if ($('oauthLoginReuseCheck')) $('oauthLoginReuseCheck').onchange = updateLoginReuse;
 
   initTheme();
   checkAuth();

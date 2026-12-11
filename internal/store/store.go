@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/vilk/robin2api/internal/oauth"
+	"github.com/vilk/robin2api/internal/proxy"
 )
 
 // ModelVerification records per-model upstream verification or precondition rejection state.
@@ -46,25 +47,34 @@ type AccountRecord struct {
 	LastErrorCode  string                       `json:"last_error_code,omitempty"`
 	LastErrorModel string                       `json:"last_error_model,omitempty"`
 	LastErrorAt    int64                        `json:"last_error_at,omitempty"`
+
+	// Proxy is this account's own outbound proxy URL (http, https, socks5). Empty means the global egress applies.
+	Proxy string `json:"proxy,omitempty"`
 }
 
 // PublicAccountView strips sensitive tokens for safe JSON rendering in Admin UI and APIs.
 type PublicAccountView struct {
-	ID            string                       `json:"id"`
-	Email         string                       `json:"email"`
-	Label         string                       `json:"label"`
-	Enabled       bool                         `json:"enabled"`
-	HasRefresh    bool                         `json:"has_refresh"`
-	ExpiresAt     int64                        `json:"expires_at_ms"`
-	CreatedAt     string                       `json:"created_at"`
-	UpdatedAt     string                       `json:"updated_at"`
-	Subscription  oauth.SubscriptionInfo       `json:"subscription"`
-	Terms         oauth.TermsInfo              `json:"terms"`
-	Quota         oauth.QuotaInfo              `json:"quota"`
-	ModelStates   map[string]ModelVerification `json:"model_states"`
-	LastErrorCode string                       `json:"last_error_code,omitempty"`
-	LastErrorAt   int64                        `json:"last_error_at,omitempty"`
-	NeedsReconnect bool                        `json:"needs_reconnect"`
+	ID             string                       `json:"id"`
+	Email          string                       `json:"email"`
+	Label          string                       `json:"label"`
+	Enabled        bool                         `json:"enabled"`
+	HasRefresh     bool                         `json:"has_refresh"`
+	ExpiresAt      int64                        `json:"expires_at_ms"`
+	CreatedAt      string                       `json:"created_at"`
+	UpdatedAt      string                       `json:"updated_at"`
+	Subscription   oauth.SubscriptionInfo       `json:"subscription"`
+	Terms          oauth.TermsInfo              `json:"terms"`
+	Quota          oauth.QuotaInfo              `json:"quota"`
+	ModelStates    map[string]ModelVerification `json:"model_states"`
+	LastErrorCode  string                       `json:"last_error_code,omitempty"`
+	LastErrorAt    int64                        `json:"last_error_at,omitempty"`
+	NeedsReconnect bool                         `json:"needs_reconnect"`
+	// Proxy is the account's outbound proxy URL with its password hidden; HasProxy tells whether one is set.
+	Proxy    string `json:"proxy,omitempty"`
+	HasProxy bool   `json:"has_proxy"`
+	// HasFingerprint tells whether a browser fingerprint is saved for this account: it is the one the Google
+	// authorisation was completed with, and it is reused when the account is re-authorised.
+	HasFingerprint bool `json:"has_fingerprint"`
 }
 
 // APIKeyRecord stores a client bearer token (hash for auth + secret for local admin re-copy).
@@ -376,6 +386,10 @@ func (s *Store) UpsertAccount(rec *AccountRecord) (*AccountRecord, error) {
 		if rec.Quota.Status != "" {
 			existing.Quota = rec.Quota
 		}
+		// A reconnect keeps the account's own proxy unless the operator entered one.
+		if strings.TrimSpace(rec.Proxy) != "" {
+			existing.Proxy = strings.TrimSpace(rec.Proxy)
+		}
 		existing.LastErrorCode = ""
 		existing.LastErrorModel = ""
 		existing.LastErrorAt = 0
@@ -502,6 +516,8 @@ func (s *Store) PublicAccounts() []PublicAccountView {
 			LastErrorCode:  a.LastErrorCode,
 			LastErrorAt:    a.LastErrorAt,
 			NeedsReconnect: needsReconnect,
+			Proxy:          proxy.MaskURL(a.Proxy),
+			HasProxy:       strings.TrimSpace(a.Proxy) != "",
 		})
 	}
 	return views

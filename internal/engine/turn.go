@@ -181,6 +181,10 @@ type Engine struct {
 
 	refreshMu    sync.Mutex
 	refreshLocks map[string]*sync.Mutex
+
+	egressMu      sync.Mutex
+	egressCache   map[string]*egress // one outbound path per account proxy URL
+	egressDialers []*proxy.Dialer
 }
 
 // New 构造并初始化核心调度引擎。
@@ -209,6 +213,7 @@ func New(st *store.Store, dialer *proxy.Dialer) *Engine {
 func (e *Engine) Shutdown() {
 	e.Queue.Close()
 	e.Dialer.CloseAll()
+	e.closeEgresses()
 }
 
 // EnsureValidAccessToken 返回指定账号的可用访问令牌，临期时通过单飞锁自动续期。
@@ -245,13 +250,18 @@ func (e *Engine) EnsureValidAccessToken(ctx context.Context, accountID string) (
 		return acc.AccessToken, nil
 	}
 
+	// The token is renewed through the account's own proxy so Google sees one network location per account.
+	eg, err := e.egressFor(acc)
+	if err != nil {
+		return "", err
+	}
 	stCfg := e.Store.Settings()
 	toks, err := oauth.RefreshAccessToken(ctx, oauth.Config{
 		ClientID:       stCfg.OAuthClientID,
 		ClientSecret:   stCfg.OAuthClientSecret,
 		NativeLoopback: true,
 		TokenURL:       e.TokenURL,
-		HTTPClient:     e.HTTPClient,
+		HTTPClient:     eg.client,
 	}, acc.RefreshToken)
 	if err != nil {
 		code := "ROBIN_TOKEN_RENEW_FAIL"
@@ -480,11 +490,20 @@ func (e *Engine) runSingleAttempt(
 		return nil, &TurnError{Code: "ROBIN_TOKEN_RENEW_FAIL", Status: 502, Message: err.Error()}
 	}
 
+	// Every request made on behalf of this account leaves through the account's own proxy when it has one.
+	eg, err := e.egressFor(acc)
+	if err != nil {
+		if te, ok := err.(*TurnError); ok {
+			return nil, te
+		}
+		return nil, &TurnError{Code: AccountProxyInvalidCode, Status: 500, Message: err.Error()}
+	}
+
 	var blobRefs []wire.ImageBlobRef
 	if len(req.Images) > 0 {
 		tokSum := sha256.Sum256([]byte(token))
 		scope := acc.ID + ":" + hex.EncodeToString(tokSum[:8])
-		refs, err := e.Uploader.UploadBatch(ctx, scope, token, req.Images)
+		refs, err := eg.uploader.UploadBatch(ctx, scope, token, req.Images)
 		if err != nil {
 			return nil, &TurnError{Code: "ROBIN_MEDIA_UPLOAD_FAIL", Status: 502, Message: err.Error()}
 		}
@@ -546,7 +565,7 @@ func (e *Engine) runSingleAttempt(
 	httpReq.Header.Set("Grpc-Timeout", "600000m")
 	httpReq.Header.Set("User-Agent", wire.UserAgent)
 
-	resp, err := e.HTTPClient.Do(httpReq)
+	resp, err := eg.client.Do(httpReq)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, &TurnError{Code: "ROBIN_CLIENT_ABORTED", Status: 499}
@@ -984,7 +1003,7 @@ readLoop:
 		go func(tok, cid string) {
 			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cleanCancel()
-			_ = e.RPC.DeleteConversation(cleanCtx, tok, cid)
+			_ = eg.rpc.DeleteConversation(cleanCtx, tok, cid)
 		}(token, lastConvID)
 	}
 
