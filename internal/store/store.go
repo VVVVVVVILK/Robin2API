@@ -18,9 +18,9 @@ import (
 	"github.com/vilk/robin2api/internal/oauth"
 )
 
-// ModelVerification records per-model upstream verification or precondition rejection state.
+// ModelVerification records per-model upstream verification state (diagnostic only; never hides models).
 type ModelVerification struct {
-	State               string `json:"state"` // unverified | verified | rejected
+	State               string `json:"state"` // unverified | verified
 	CheckedAt           int64  `json:"checked_at,omitempty"`
 	Mode                int    `json:"mode,omitempty"`
 	AttributionVerified bool   `json:"attribution_verified,omitempty"`
@@ -203,13 +203,22 @@ func Open(dir string, envAdminPassword string) (*Store, error) {
 	if s.state.APIKeys == nil {
 		s.state.APIKeys = make(map[string]*APIKeyRecord)
 	}
-	// 向后兼容旧版 state.json：补齐空 map 防止空指针，完整保留原有 accounts / api_keys / subscription 数据。
+	// 向后兼容旧版 state.json：补齐空 map 防止空指针，完整保留原有 accounts / api_keys / subscription 数据；
+	// 同时一次性自愈清理历史上因报错残留的 ModelStates[m].State == "rejected"，避免升级后误锁模型。
+	healedRejected := false
 	for _, acc := range s.state.Accounts {
 		if acc == nil {
 			continue
 		}
 		if acc.ModelStates == nil {
 			acc.ModelStates = make(map[string]ModelVerification)
+		} else {
+			for mKey, ms := range acc.ModelStates {
+				if ms.State == "rejected" {
+					delete(acc.ModelStates, mKey)
+					healedRejected = true
+				}
+			}
 		}
 		if acc.Subscription.Status == "" && acc.Subscription.Tier == "" {
 			acc.Subscription = oauth.SubscriptionInfo{Source: "unknown", Status: "unqueried", Tier: "unknown"}
@@ -222,6 +231,9 @@ func Open(dir string, envAdminPassword string) (*Store, error) {
 		}
 	}
 	normalizeSettings(&s.state.Settings)
+	if healedRejected {
+		_ = s.saveLocked()
+	}
 	if envAdminPassword != "" {
 		s.setAdminPasswordLocked(strings.TrimSpace(envAdminPassword))
 		_ = s.saveLocked()

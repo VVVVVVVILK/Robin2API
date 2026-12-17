@@ -130,10 +130,70 @@ func TestStoreLegacyStateBackwardCompatibility(t *testing.T) {
 	if len(s.ListAPIKeys()) != 1 {
 		t.Fatalf("legacy api_keys must be preserved, got %d", len(s.ListAPIKeys()))
 	}
-	if err := s.SetLastRunVersion("1.2.0"); err != nil {
+	if err := s.SetLastRunVersion("1.2.1"); err != nil {
 		t.Fatalf("SetLastRunVersion: %v", err)
 	}
-	if s.LastRunVersion() != "1.2.0" {
-		t.Fatalf("expected LastRunVersion=1.2.0, got %q", s.LastRunVersion())
+	if s.LastRunVersion() != "1.2.1" {
+		t.Fatalf("expected LastRunVersion=1.2.1, got %q", s.LastRunVersion())
+	}
+}
+
+func TestStoreOpenHealsLegacyRejectedModelStates(t *testing.T) {
+	dir := t.TempDir()
+	dirtyJSON := `{
+  "version": 1,
+  "admin_password_salt": "abcd",
+  "admin_password_hash": "efgh",
+  "settings": { "host": "127.0.0.1", "port": 8787 },
+  "accounts": {
+    "acc_pro_dirty": {
+      "id": "acc_pro_dirty",
+      "email": "pro@example.com",
+      "subject": "sub_pro_dirty",
+      "enabled": true,
+      "access_token": "at_1",
+      "refresh_token": "rt_1",
+      "subscription": {
+        "source": "official",
+        "rpc": "GetUserStatus",
+        "status": "ok",
+        "tier": "pro"
+      },
+      "model_states": {
+        "gemini-neon": { "state": "rejected", "error_code": "ROBIN_UPSTREAM_PRECONDITION" },
+        "gemini-hydrogen": { "state": "verified", "mode": 1 }
+      }
+    }
+  },
+  "api_keys": {}
+}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(dirtyJSON), 0o600); err != nil {
+		t.Fatalf("write dirty state.json: %v", err)
+	}
+	s, err := Open(dir, "")
+	if err != nil {
+		t.Fatalf("Open dirty state: %v", err)
+	}
+	acc, ok := s.GetAccount("acc_pro_dirty")
+	if !ok {
+		t.Fatal("missing account after Open")
+	}
+	if _, hasRejected := acc.ModelStates["gemini-neon"]; hasRejected {
+		t.Fatalf("expected stale rejected state to be auto-cleaned, still present: %+v", acc.ModelStates)
+	}
+	if ms, ok := acc.ModelStates["gemini-hydrogen"]; !ok || ms.State != "verified" {
+		t.Fatalf("expected verified state to be preserved, got %+v", acc.ModelStates)
+	}
+	if acc.Subscription.ConfirmedTier() != "pro" {
+		t.Fatalf("expected Pro subscription intact, got %+v", acc.Subscription)
+	}
+	// 再次重新打开确认自愈结果已持久化落盘
+	s2, err := Open(dir, "")
+	if err != nil {
+		t.Fatalf("Re-open healed state: %v", err)
+	}
+	acc2, _ := s2.GetAccount("acc_pro_dirty")
+	if _, hasRejected := acc2.ModelStates["gemini-neon"]; hasRejected {
+		t.Fatalf("healed state did not persist across reload: %+v", acc2.ModelStates)
 	}
 }

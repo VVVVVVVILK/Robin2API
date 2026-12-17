@@ -109,25 +109,17 @@ func (p *AccountPool) SetCapacityCallback(fn func()) {
 	p.mu.Unlock()
 }
 
-// ModelRoutingAllowed 按账号已确认套餐等级与验证记录判断该账号是否允许承接目标模型：
+// ModelRoutingAllowed 严格以上游已确认套餐等级（ConfirmedTier）为唯一真相源判断账号是否有资格承接目标模型：
 // - Free / Plus / Unknown：仅开放 gemini-auto、gemini-flash-lite、gemini-hydrogen
 // - Pro：额外开放 gemini-neon（排除 gemini-carbon）
 // - Ultra（含 ultra_pro）：全量开放（含 gemini-carbon）
-// 若账号对目标模型已手动/实测标记 verified 则放行，标记 rejected 则禁止。
+// 绝不因任何历史调用报错（rejected 状态）永久隐藏或拦截模型。
 func ModelRoutingAllowed(acc *store.AccountRecord, model string) bool {
 	if acc == nil || !acc.Enabled {
 		return false
 	}
 	if acc.AccessToken == "" && acc.RefreshToken == "" {
 		return false
-	}
-	if ms, ok := acc.ModelStates[model]; ok {
-		if ms.State == "rejected" {
-			return false
-		}
-		if ms.State == "verified" {
-			return true
-		}
 	}
 	tier := acc.Subscription.ConfirmedTier()
 	switch model {

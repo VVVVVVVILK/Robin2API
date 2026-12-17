@@ -80,17 +80,16 @@ func TestModelTierRoutingAndDeepProEligibility(t *testing.T) {
 		}
 	}
 
-	// 手动 verified 覆盖允许放行；rejected 覆盖禁止放行
-	proVerified := mkAcc("a_pro_ver", "ok", "pro")
-	proVerified.ModelStates = map[string]store.ModelVerification{
-		"gemini-carbon": {State: "verified"},
-		"gemini-neon":   {State: "rejected"},
+	// 历史残留的 rejected 状态绝不能再拦截或隐藏模型，路由严格以 ConfirmedTier() 为唯一真相源
+	proWithStaleRejected := mkAcc("a_pro_stale", "ok", "pro")
+	proWithStaleRejected.ModelStates = map[string]store.ModelVerification{
+		"gemini-neon": {State: "rejected"},
 	}
-	if !ModelRoutingAllowed(proVerified, "gemini-carbon") {
-		t.Fatal("verified override must allow gemini-carbon")
+	if !ModelRoutingAllowed(proWithStaleRejected, "gemini-neon") {
+		t.Fatal("stale rejected state must NOT block pro account from gemini-neon")
 	}
-	if ModelRoutingAllowed(proVerified, "gemini-neon") {
-		t.Fatal("rejected override must block gemini-neon")
+	if ModelRoutingAllowed(proWithStaleRejected, "gemini-carbon") {
+		t.Fatal("pro account must still be excluded from Ultra-only gemini-carbon")
 	}
 }
 

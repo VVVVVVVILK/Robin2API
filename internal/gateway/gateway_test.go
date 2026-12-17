@@ -758,3 +758,193 @@ func TestModelEffortsStrictTierVisibilityAndWireFields(t *testing.T) {
 		t.Fatalf("gemini-auto must omit fields 47/48 and set smart=1, got hasMode=%v hasThink=%v smart=%d", hasMode, hasThink, smart)
 	}
 }
+
+func TestErrorsNeverLockModelsOrDowngradeTierAndPreconditionAutoTerms(t *testing.T) {
+	// 场景状态机：
+	// "region_403"        -> 上游返回 HTTP 403 + Grpc-Message: unsupported location
+	// "precond_auto_ok"   -> 首次 ProcessQuery 返回 gRPC 9，AcceptMainTerms 成功后重试返回 200
+	// "precond_persist"   -> ProcessQuery 持续返回 gRPC 9（不写 rejected，返回 412）
+	// "refresh_503"       -> GetUserStatus 返回 503（不得降级已有 Pro 套餐）
+	// "ok"                -> 恢复正常返回 200
+	mode := "region_403"
+	var termsAccepted bool
+	var acceptCalls int
+
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case wire.RPCGetUserStatus:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case wire.RPCGetUsageInfo:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case wire.RPCGetTermsVersion:
+			if mode == "precond_auto_ok" {
+				w.Header().Set("Content-Type", "application/grpc")
+				w.Header().Set("Grpc-Status", "0")
+				f, _ := wire.FrameGRPC(wire.FieldVarint(1, 2))
+				_, _ = w.Write(f)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case wire.RPCAcceptTerms:
+			acceptCalls++
+			if mode == "precond_auto_ok" {
+				termsAccepted = true
+				w.Header().Set("Content-Type", "application/grpc")
+				w.Header().Set("Grpc-Status", "0")
+				f, _ := wire.FrameGRPC(nil)
+				_, _ = w.Write(f)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case wire.RPCProcessQuery:
+			switch mode {
+			case "region_403":
+				w.Header().Set("Grpc-Message", "User location is not supported for the API use.")
+				w.WriteHeader(http.StatusForbidden)
+			case "precond_auto_ok":
+				w.Header().Set("Content-Type", "application/grpc")
+				if !termsAccepted {
+					w.Header().Set("Grpc-Status", "9")
+					w.Header().Set("Grpc-Message", "terms not accepted")
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Grpc-Status", "0")
+				_, _ = w.Write(buildTestRobinFrame("conv-terms-ok", "条款自动确认后恢复正常"))
+			case "precond_persist":
+				w.Header().Set("Content-Type", "application/grpc")
+				w.Header().Set("Grpc-Status", "9")
+				w.Header().Set("Grpc-Message", "terms required")
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.Header().Set("Content-Type", "application/grpc")
+				w.Header().Set("Grpc-Status", "0")
+				_, _ = w.Write(buildTestRobinFrame("conv-recovered", "恢复后正常响应"))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockUpstream.Close()
+
+	st, err := store.Open(t.TempDir(), "admin123456")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	_, _ = st.UpsertAccount(&store.AccountRecord{
+		ID: "acc_pro_1", Email: "pro@test.local", Enabled: true,
+		AccessToken: "valid-tok", RefreshToken: "valid-ref",
+		ExpiresAt:    time.Now().Add(time.Hour).UnixMilli(),
+		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "pro"},
+		Terms:        oauth.TermsInfo{Status: "unknown"},
+	})
+	_, apiKey, err := st.CreateAPIKey("k1")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+
+	eng := engine.New(st, proxy.NewDialer(""))
+	eng.HTTPClient = mockUpstream.Client()
+	eng.RobinOrigin = mockUpstream.URL
+	eng.RPC.Origin = mockUpstream.URL
+	srv := NewServer(eng)
+	defer srv.CloseFlows()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	assertProModelsIntact := func(stage string) {
+		t.Helper()
+		acc, ok := st.GetAccount("acc_pro_1")
+		if !ok || acc.Subscription.ConfirmedTier() != "pro" {
+			t.Fatalf("[%s] Pro ConfirmedTier degraded: %+v", stage, acc)
+		}
+		if ms, has := acc.ModelStates["gemini-neon"]; has && ms.State == "rejected" {
+			t.Fatalf("[%s] must never write rejected into ModelStates: %+v", stage, acc.ModelStates)
+		}
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/models", nil)
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("[%s] GET /v1/models failed: %v %v", stage, err, resp)
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		foundNeon := false
+		for _, m := range body.Data {
+			if m.ID == "gemini-neon" {
+				foundNeon = true
+			}
+		}
+		if len(body.Data) != 4 || !foundNeon {
+			t.Fatalf("[%s] Pro /v1/models must keep all 4 models including gemini-neon, got %+v", stage, body.Data)
+		}
+	}
+
+	callNeon := func() (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gemini-neon","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST chat: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	// 1. 断网 / 代理不可达：返回清晰中文报错，不降级套餐、不隐藏模型
+	eng.RobinOrigin = "http://127.0.0.1:1"
+	code, body := callNeon()
+	if code != http.StatusBadGateway || !strings.Contains(body, "网络/代理不可达") {
+		t.Fatalf("dial fail expected 502 Chinese error, got %d %s", code, body)
+	}
+	assertProModelsIntact("after_dial_fail")
+	eng.RobinOrigin = mockUpstream.URL
+
+	// 2. 节点地区不受支持（HTTP 403）：返回清晰中文地区提示，不误报无套餐资格、不隐藏模型
+	mode = "region_403"
+	code, body = callNeon()
+	if code != http.StatusForbidden || !strings.Contains(body, "节点地区不受支持") || strings.Contains(body, "无 Pro") {
+		t.Fatalf("region 403 expected region Chinese error, got %d %s", code, body)
+	}
+	assertProModelsIntact("after_region_403")
+
+	// 3. 持续 gRPC 9（条款未确认且自动确认失败）：返回 412 中文提示，绝不写入 rejected、不隐藏模型
+	mode = "precond_persist"
+	code, body = callNeon()
+	if code != http.StatusPreconditionFailed || !strings.Contains(body, "服务条款未确认") {
+		t.Fatalf("precondition persist expected 412 terms error, got %d %s", code, body)
+	}
+	assertProModelsIntact("after_precond_persist")
+
+	// 4. 订阅刷新接口 503 失败：必须完整保留已有 Pro 套餐，绝不降级成 unknown/free
+	_, _, _ = srv.refreshSingleAccount(t.Context(), "acc_pro_1", "pro@test.local")
+	assertProModelsIntact("after_refresh_503")
+
+	// 5. 条款未确认首次触发 gRPC 9 时自动静默确认条款并重试成功
+	mode = "precond_auto_ok"
+	termsAccepted = false
+	code, body = callNeon()
+	if code != http.StatusOK || !strings.Contains(body, "条款自动确认后恢复正常") || acceptCalls != 1 {
+		t.Fatalf("expected auto AcceptMainTerms recovery to succeed, got code=%d acceptCalls=%d body=%s", code, acceptCalls, body)
+	}
+	assertProModelsIntact("after_precond_auto_ok")
+
+	// 6. 恢复正常网络后直接调用成功并清空 LastErrorCode
+	mode = "ok"
+	code, body = callNeon()
+	if code != http.StatusOK || !strings.Contains(body, "恢复后正常响应") {
+		t.Fatalf("expected 200 after recovery, got %d %s", code, body)
+	}
+	accFinal, _ := st.GetAccount("acc_pro_1")
+	if accFinal.LastErrorCode != "" {
+		t.Fatalf("expected LastErrorCode cleared after recovery, got %q", accFinal.LastErrorCode)
+	}
+}

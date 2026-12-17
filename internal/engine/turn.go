@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -495,6 +496,7 @@ func (e *Engine) ExecuteTurn(ctx context.Context, req TurnRequest) (*TurnResult,
 	}()
 
 	triedAccounts := map[string]bool{activeRes.Account.ID: true}
+	termsRetried := map[string]bool{}
 	emptyRetries := 0
 	toolRecoveryRetries := 0
 	const maxToolRecoveryRetries = 1
@@ -555,20 +557,32 @@ func (e *Engine) ExecuteTurn(ctx context.Context, req TurnRequest) (*TurnResult,
 			continue
 		}
 
-		// 记录账号前置条件拒绝状态或硬额度耗尽冷却。
-		if turnErr.PreconditionFail {
-			_, _ = e.Store.UpdateAccount(acc.ID, func(a *store.AccountRecord) error {
-				if a.ModelStates == nil {
-					a.ModelStates = make(map[string]store.ModelVerification)
+		// 若账号主服务条款尚未确认且触发前置条件拒绝（gRPC 9 / 412），先静默自动确认一次条款并立即重试。
+		if turnErr.PreconditionFail && !termsRetried[acc.ID] && acc.Terms.Status != "accepted" && e.RPC != nil {
+			termsRetried[acc.ID] = true
+			if tok, tokErr := e.EnsureValidAccessToken(ctx, acc.ID); tokErr == nil && tok != "" {
+				acceptCtx, acceptCancel := context.WithTimeout(ctx, 12*time.Second)
+				ti, acceptErr := e.RPC.AcceptMainTerms(acceptCtx, tok, "en")
+				acceptCancel()
+				if acceptErr == nil && ti.Status == "accepted" {
+					_, _ = e.Store.UpdateAccount(acc.ID, func(a *store.AccountRecord) error {
+						a.Terms = ti
+						return nil
+					})
+					acc.Terms = ti
+					forceFullReplay = true
+					continue
 				}
-				a.ModelStates[req.Model] = store.ModelVerification{
-					State:     "rejected",
-					CheckedAt: time.Now().UnixMilli(),
-					ErrorCode: "ROBIN_UPSTREAM_PRECONDITION",
-				}
-				return nil
-			})
+			}
 		}
+
+		// 仅记录最近诊断错误码（严禁写入 ModelStates="rejected" 永久锁死或隐藏模型）。
+		_, _ = e.Store.UpdateAccount(acc.ID, func(a *store.AccountRecord) error {
+			a.LastErrorCode = turnErr.Code
+			a.LastErrorModel = req.Model
+			a.LastErrorAt = time.Now().UnixMilli()
+			return nil
+		})
 		if turnErr.Code == "ROBIN_QUOTA_DEPLETED" {
 			e.Pool.MarkQuotaCooldown(acc.ID, req.Model, 2*time.Minute)
 		}
@@ -693,7 +707,7 @@ func (e *Engine) runSingleAttempt(
 	}
 	httpReq, err := http.NewRequestWithContext(turnCtx, http.MethodPost, strings.TrimRight(origin, "/")+wire.RPCProcessQuery, bytes.NewReader(wireBody))
 	if err != nil {
-		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DIAL_FAIL", Status: 502, Message: err.Error()}
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DIAL_FAIL", Status: 502, Message: "网络/代理不可达，请检查梯子或代理配置：" + err.Error()}
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	httpReq.Header.Set("Content-Type", "application/grpc")
@@ -706,21 +720,24 @@ func (e *Engine) runSingleAttempt(
 		if ctx.Err() != nil {
 			return nil, &TurnError{Code: "ROBIN_CLIENT_ABORTED", Status: 499}
 		}
-		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DIAL_FAIL", Status: 502, Message: err.Error()}
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DIAL_FAIL", Status: 502, Message: "网络/代理不可达，请检查梯子或代理连接：" + err.Error()}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, &TurnError{Code: "ROBIN_QUOTA_DEPLETED", Status: 429}
+		return nil, &TurnError{Code: "ROBIN_QUOTA_DEPLETED", Status: 429, Message: "上游额度暂时耗尽，请稍后重试或切换账号"}
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: resp.StatusCode}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: http.StatusUnauthorized, Message: "账号登录凭据已失效，请在「账号管理」重新登录授权"}
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: http.StatusForbidden, Message: classifyForbiddenMessage(extractGRPCMessage(resp))}
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DOWN", Status: 503}
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_DOWN", Status: 503, Message: "上游服务暂时不可用，请稍后重试"}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &TurnError{Code: "ROBIN_UPSTREAM_HTTP_ERR", Status: 502, Message: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+		return nil, &TurnError{Code: "ROBIN_UPSTREAM_HTTP_ERR", Status: 502, Message: fmt.Sprintf("上游返回异常 HTTP %d", resp.StatusCode)}
 	}
 
 	splitter := toolproto.NewSplitter(req.Policy, nil)
@@ -1032,14 +1049,18 @@ readLoop:
 				grpcStatus = parsed
 			}
 		}
+		grpcMsg := extractGRPCMessage(resp)
 		if grpcStatus == 8 {
-			return nil, &TurnError{Code: "ROBIN_QUOTA_DEPLETED", Status: 429, ResponseStarted: responseStarted}
+			return nil, &TurnError{Code: "ROBIN_QUOTA_DEPLETED", Status: 429, Message: "上游额度暂时耗尽，请稍后重试或切换账号", ResponseStarted: responseStarted}
 		}
-		if grpcStatus == 7 || grpcStatus == 16 {
-			return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: 403, ResponseStarted: responseStarted}
+		if grpcStatus == 16 {
+			return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: 401, Message: "账号登录凭据已失效，请在「账号管理」重新登录授权", ResponseStarted: responseStarted}
+		}
+		if grpcStatus == 7 {
+			return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: 403, Message: classifyForbiddenMessage(grpcMsg), ResponseStarted: responseStarted}
 		}
 		if grpcStatus == 9 {
-			return nil, &TurnError{Code: "ROBIN_UPSTREAM_PRECONDITION", Status: 412, PreconditionFail: true, ResponseStarted: responseStarted}
+			return nil, &TurnError{Code: "ROBIN_UPSTREAM_PRECONDITION", Status: 412, Message: classifyPreconditionMessage(grpcMsg), PreconditionFail: true, ResponseStarted: responseStarted}
 		}
 		if grpcStatus != 0 {
 			if lease != nil && !responseStarted {
@@ -1112,9 +1133,12 @@ readLoop:
 		}
 	}
 
-	// 持久化已验证的模型可用状态及响应内附带的被动额度信息。
-	if verifiedModel || passiveQuota != nil {
+	// 持久化已验证的模型可用状态、被动额度信息，并在恢复成功后清空历史诊断错误码。
+	if verifiedModel || passiveQuota != nil || acc.LastErrorCode != "" {
 		_, _ = e.Store.UpdateAccount(acc.ID, func(a *store.AccountRecord) error {
+			a.LastErrorCode = ""
+			a.LastErrorModel = ""
+			a.LastErrorAt = 0
 			if verifiedModel {
 				if a.ModelStates == nil {
 					a.ModelStates = make(map[string]store.ModelVerification)
@@ -1200,6 +1224,56 @@ readLoop:
 		ThoughtsPresent:        sawThoughts,
 		EffectiveThinkingLevel: req.ThinkingLevel,
 	}, nil
+}
+
+func extractGRPCMessage(resp *http.Response) string {
+	if resp == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(resp.Trailer.Get("Grpc-Message"))
+	if raw == "" {
+		raw = strings.TrimSpace(resp.Header.Get("Grpc-Message"))
+	}
+	if raw == "" {
+		return ""
+	}
+	if decoded, err := url.QueryUnescape(raw); err == nil && decoded != "" {
+		return decoded
+	}
+	return raw
+}
+
+func isRegionRestrictionMsg(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{"location", "region", "country", "territory", "not available", "unsupported locale", "user location"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyForbiddenMessage(grpcMsg string) string {
+	if isRegionRestrictionMsg(grpcMsg) {
+		return "节点地区不受支持，请切换代理节点后重试"
+	}
+	if grpcMsg != "" {
+		return "上游拒绝访问（请检查节点地区或账号状态）：" + grpcMsg
+	}
+	return "节点地区不受支持或上游拒绝访问，请切换代理节点后重试"
+}
+
+func classifyPreconditionMessage(grpcMsg string) string {
+	if isRegionRestrictionMsg(grpcMsg) {
+		return "节点地区不受支持，请切换代理节点后重试"
+	}
+	if grpcMsg != "" {
+		return "服务条款未确认，请在账号操作台点击「确认服务条款」（" + grpcMsg + "）"
+	}
+	return "服务条款未确认，请在账号操作台点击「确认服务条款」后重试"
 }
 
 func verifyModelAttribution(spec ModelSpec, observedMode uint64, attribution string) *TurnError {

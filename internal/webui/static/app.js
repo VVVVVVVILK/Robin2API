@@ -191,7 +191,7 @@
   async function checkAuth() {
     try {
       const status = await api('/api/console/auth/status');
-      const verTag = 'v' + (status.version || '1.2.0');
+      const verTag = 'v' + (status.version || '1.2.1');
       $('navVersion').textContent = verTag;
       if ($('setCurrentVersion')) $('setCurrentVersion').textContent = verTag;
       if (status.authenticated) {
@@ -735,7 +735,7 @@
     const msEntries = Object.entries(ms);
     if (msEntries.length > 0) {
       parts.push('<div class="qm-section-title">模型级验证状态</div>');
-      const stateLabel = (st) => st === 'verified' ? '可用' : (st === 'rejected' ? '受限' : '未验证');
+      const stateLabel = (st) => st === 'verified' ? '已验证' : '未验证';
       parts.push('<div class="qm-model-grid">' + msEntries.map(([mid, info]) => `
         <div class="qm-model-chip">
           <span>${escapeHtml(mid)}</span>
@@ -1376,7 +1376,7 @@
     if (mobBanner) {
       mobBanner.hidden = !hasUpd;
       if (hasUpd && $('mobileUpdateText')) {
-        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.0'}）`;
+        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.1'}）`;
       }
     }
     if (openBtn) {
@@ -1400,8 +1400,8 @@
     const data = st || latestUpdateStatus;
     if (!data) return;
     $('updateModalTitle').textContent = data.has_update ? `发现新版本 ${data.latest_version}` : '当前已是最新版本';
-    $('updateCurVer').textContent = data.current_version || 'v1.2.0';
-    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.0';
+    $('updateCurVer').textContent = data.current_version || 'v1.2.1';
+    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.1';
     const pubText = data.published_at ? `发布时间：${formatLocalTime(data.published_at)}` : '';
     const titleText = data.release_name ? `${data.release_name}` : '';
     $('updateReleaseMeta').textContent = [titleText, pubText].filter(Boolean).join(' · ') || (data.repo || '');
