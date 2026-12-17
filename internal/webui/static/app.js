@@ -239,8 +239,9 @@
         refreshLogs();
       }
     }, 3000);
-    fetchUpdateStatus();
-    setTimeout(fetchUpdateStatus, 6500);
+    fetchUpdateStatus(true);
+    setTimeout(() => fetchUpdateStatus(true), 4500);
+    setTimeout(() => fetchUpdateStatus(true), 10000);
   }
 
   // First-Run Setup & Login
@@ -1347,6 +1348,7 @@
 
   // Settings Save + Proxy Test + Change Password
   let latestUpdateStatus = null;
+  let autoPromptedUpdateVer = '';
 
   function openExternalLink(url) {
     if (!url || url === '#') return;
@@ -1357,7 +1359,7 @@
     window.open(url, '_blank', 'noopener,noreferrer');
   }
 
-  function renderUpdateStatus(st) {
+  function renderUpdateStatus(st, allowAutoPopup = false) {
     if (!st) return;
     latestUpdateStatus = st;
     if ($('setCurrentVersion') && st.current_version) {
@@ -1394,6 +1396,14 @@
         metaEl.textContent = '后台静默检查中...';
       }
     }
+
+    // 发现新版本且当前无其他弹窗打开时，直接主动弹出更新详情弹窗（同一版本每会话仅自动弹一次）
+    if (allowAutoPopup && hasUpd && autoPromptedUpdateVer !== st.latest_version) {
+      if (!document.querySelector('dialog[open]')) {
+        autoPromptedUpdateVer = st.latest_version;
+        openUpdateModal(st);
+      }
+    }
   }
 
   function openUpdateModal(st) {
@@ -1415,10 +1425,10 @@
     }
   }
 
-  async function fetchUpdateStatus() {
+  async function fetchUpdateStatus(allowAutoPopup = false) {
     try {
       const st = await api('/api/admin/update');
-      renderUpdateStatus(st);
+      renderUpdateStatus(st, allowAutoPopup);
     } catch {
       // 静默忽略，不影响主界面使用
     }

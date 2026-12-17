@@ -38,6 +38,7 @@ func buildTestRobinFrame(convID, text string) []byte {
 
 func TestGatewayEndToEndRoutesAdminAnthropicAndManualOAuth(t *testing.T) {
 	t.Setenv("ROBIN_OAUTH_CLIENT_ID", "test-gw-client.apps.googleusercontent.com")
+	t.Setenv("ROBIN_UPDATE_REPO", "")
 	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case wire.RPCProcessQuery:

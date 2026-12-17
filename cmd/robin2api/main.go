@@ -214,7 +214,7 @@ func runServe(args []string) error {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
 	if srv.Updater != nil {
-		srv.Updater.StartBackgroundCheck(bgCtx, 5*time.Second)
+		srv.Updater.StartBackgroundCheck(bgCtx, 3*time.Second)
 	}
 	srv.StartUpgradeReprobeIfNeeded(bgCtx)
 

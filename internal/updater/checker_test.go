@@ -169,3 +169,89 @@ func TestCheckerTimeoutAndErrorGracefulDegrade(t *testing.T) {
 		t.Fatalf("expected graceful degrade on timeout, got %+v", st2)
 	}
 }
+
+func TestStatusOrRefreshAutoFetchesWhenUncachedOrExpired(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		tag := "v1.2.2"
+		if n >= 2 {
+			tag = "v1.3.0"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": tag,
+			"name":     "Release " + tag,
+			"body":     "notes",
+			"html_url": "https://github.com/VVVVVVVILK/Robin2API/releases/tag/" + tag,
+		})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	c := NewChecker("1.2.1", DefaultRepo, srv.Client(), nil)
+	c.apiBase = srv.URL
+	c.nowFunc = func() time.Time { return now }
+
+	// 首次尚未检查过 -> 自动触发检查并返回新版
+	st1 := c.StatusOrRefresh(context.Background())
+	if !st1.HasUpdate || st1.LatestVersion != "v1.2.2" || hits.Load() != 1 {
+		t.Fatalf("expected initial auto refresh to fetch v1.2.2, got hits=%d st=%+v", hits.Load(), st1)
+	}
+
+	// 缓存未过期 -> 零网络请求复用缓存
+	now = now.Add(2 * time.Hour)
+	st2 := c.StatusOrRefresh(context.Background())
+	if hits.Load() != 1 || st2.LatestVersion != "v1.2.2" {
+		t.Fatalf("expected cached hit without network call, hits=%d st=%+v", hits.Load(), st2)
+	}
+
+	// 超过 6 小时缓存过期 -> 自动再次联网拉取新版 v1.3.0
+	now = now.Add(5 * time.Hour)
+	st3 := c.StatusOrRefresh(context.Background())
+	if hits.Load() != 2 || !st3.HasUpdate || st3.LatestVersion != "v1.3.0" {
+		t.Fatalf("expected expired cache to refresh v1.3.0, hits=%d st=%+v", hits.Load(), st3)
+	}
+}
+
+func TestStartBackgroundCheckInitialAndPeriodicTicker(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v1.4.0",
+			"html_url": "https://github.com/VVVVVVVILK/Robin2API/releases/tag/v1.4.0",
+		})
+	}))
+	defer srv.Close()
+
+	c := NewChecker("1.2.1", DefaultRepo, srv.Client(), nil)
+	c.apiBase = srv.URL
+	c.cacheTTL = 60 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartBackgroundCheck(ctx, 20*time.Millisecond)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if hits.Load() >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if hits.Load() < 2 {
+		t.Fatalf("expected initial + periodic ticker checks (>=2 hits), got %d", hits.Load())
+	}
+	st := c.CachedStatus()
+	if !st.HasUpdate || st.LatestVersion != "v1.4.0" {
+		t.Fatalf("expected cached v1.4.0 update, got %+v", st)
+	}
+
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+	afterCancel := hits.Load()
+	time.Sleep(100 * time.Millisecond)
+	if hits.Load() != afterCancel {
+		t.Fatalf("background checker must stop after ctx cancel: before=%d after=%d", afterCancel, hits.Load())
+	}
+}

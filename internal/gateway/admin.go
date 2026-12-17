@@ -661,7 +661,7 @@ func (s *Server) handleAdminUpdateStatus(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, map[string]any{"current_version": "v" + Version, "latest_version": "v" + Version, "has_update": false, "enabled": false})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.Updater.CachedStatus())
+	writeJSON(w, http.StatusOK, s.Updater.StatusOrRefresh(r.Context()))
 }
 
 func (s *Server) handleAdminUpdateCheck(w http.ResponseWriter, r *http.Request) {
