@@ -13,6 +13,7 @@ import (
 	"github.com/vilk/robin2api/internal/logging"
 	"github.com/vilk/robin2api/internal/store"
 	"github.com/vilk/robin2api/internal/updater"
+	"github.com/vilk/robin2api/internal/usage"
 	"github.com/vilk/robin2api/internal/webui"
 )
 
@@ -24,6 +25,7 @@ type Server struct {
 	Engine       *engine.Engine
 	Logger       *logging.Logger
 	Updater      *updater.Checker
+	Usage        *usage.Tracker
 	StartedAt    time.Time
 	UserInfoURL  string // optional override for tests
 	ProxyTestURL string // optional override for tests
@@ -55,10 +57,17 @@ func NewServerWithLogger(eng *engine.Engine, logger *logging.Logger) *Server {
 	if eng != nil && eng.Dialer != nil {
 		updClient = eng.Dialer.NewHTTPClient(updater.DefaultRequestTimeout, nil)
 	}
+	var usageTracker *usage.Tracker
+	if eng != nil && eng.Store != nil {
+		if ut, err := usage.Open(eng.Store.DataDir()); err == nil {
+			usageTracker = ut
+		}
+	}
 	s := &Server{
 		Engine:    eng,
 		Logger:    logger,
 		Updater:   updater.NewChecker(Version, updater.ResolveRepoFromEnv(), updClient, logger),
+		Usage:     usageTracker,
 		StartedAt: time.Now(),
 		sessions:  make(map[string]*adminSession),
 		flows:     make(map[string]*managedOAuthFlow),
@@ -142,6 +151,30 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"service":    "robin2api",
 		"version":    Version,
 		"uptime_sec": int64(time.Since(s.StartedAt).Seconds()),
+	})
+}
+
+func (s *Server) recordTurnUsage(protocol string, res *engine.TurnResult) {
+	if s == nil || s.Usage == nil || res == nil {
+		return
+	}
+	accLabel := res.AccountID
+	if s.Engine != nil && s.Engine.Store != nil && res.AccountID != "" {
+		if acc, ok := s.Engine.Store.GetAccount(res.AccountID); ok && acc != nil {
+			accLabel = usage.MaskAccountLabel(acc.Label, acc.Email, acc.ID)
+		}
+	}
+	inTok := int64(res.PromptTokens)
+	outTok := int64(res.CompletionTokens)
+	cachedTok := int64(res.CachedTokens)
+	s.Usage.Record(usage.Record{
+		Model:        res.Model,
+		AccountLabel: accLabel,
+		Protocol:     protocol,
+		InputTokens:  inTok,
+		OutputTokens: outTok,
+		CachedTokens: cachedTok,
+		TotalTokens:  inTok + outTok,
 	})
 }
 

@@ -70,6 +70,8 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/admin/update", s.requireAdmin(s.handleAdminUpdateStatus))
 	mux.HandleFunc("/api/admin/update/check", s.requireAdmin(s.handleAdminUpdateCheck))
+	mux.HandleFunc("/api/admin/usage", s.requireAdmin(s.handleAdminUsage))
+	mux.HandleFunc("/api/admin/usage/clear", s.requireAdmin(s.handleAdminUsageClear))
 }
 
 func (s *Server) getSession(r *http.Request) (*adminSession, bool) {
@@ -676,6 +678,35 @@ func (s *Server) handleAdminUpdateCheck(w http.ResponseWriter, r *http.Request) 
 		s.logInfo("Update", "手动检查更新：发现新版本 %s（当前 %s）", st.LatestVersion, st.CurrentVersion)
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleAdminUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	days := 7
+	if rawDays := strings.TrimSpace(r.URL.Query().Get("days")); rawDays != "" {
+		if n, err := strconv.Atoi(rawDays); err == nil && (n == 7 || n == 14 || n == 30) {
+			days = n
+		}
+	}
+	writeJSON(w, http.StatusOK, s.Usage.Report(days))
+}
+
+func (s *Server) handleAdminUsageClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	if s.Usage != nil {
+		if err := s.Usage.Clear(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"code": "ROBIN_USAGE_CLEAR_FAIL", "message": err.Error()}})
+			return
+		}
+	}
+	s.logInfo("Usage", "已清空 Token 消耗统计记录")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // StartUpgradeReprobeIfNeeded 在检测到版本覆盖升级（ROBIN_UPGRADE_REPROBE=1 或 state.json 版本变更）

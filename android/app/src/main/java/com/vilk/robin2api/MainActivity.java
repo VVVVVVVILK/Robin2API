@@ -46,16 +46,19 @@ public class MainActivity extends Activity implements GatewayService.StateListen
     private static final String KEY_WEB_VER_CODE = "web_version_code";
     private static final String KEY_WEB_VER_NAME = "web_version_name";
 
-    private static final int COLOR_BG = Color.parseColor("#171629");
-    private static final int COLOR_TOP = Color.parseColor("#1f1d34");
-    private static final int COLOR_SURFACE = Color.parseColor("#242239");
-    private static final int COLOR_BORDER = Color.parseColor("#6f5ea8");
-    private static final int COLOR_INK = Color.parseColor("#f3f0ff");
-    private static final int COLOR_MUTED = Color.parseColor("#aba3cc");
+    // 暖纸浅色（paper-light）原生顶栏与状态配色，与默认 Web 管理台保持视觉统一
+    private static final int COLOR_BG = Color.parseColor("#ece5d5");
+    private static final int COLOR_TOP = Color.parseColor("#d9cdfc");
+    private static final int COLOR_SURFACE = Color.parseColor("#fff7df");
+    private static final int COLOR_BORDER = Color.parseColor("#27233a");
+    private static final int COLOR_INK = Color.parseColor("#27233a");
+    private static final int COLOR_MUTED = Color.parseColor("#655e82");
     private static final int COLOR_ACCENT = Color.parseColor("#a8f0c6");
-    private static final int COLOR_ACCENT_2 = Color.parseColor("#b7a0ff");
-    private static final int COLOR_WARN = Color.parseColor("#fde68a");
+    private static final int COLOR_ACCENT_2 = Color.parseColor("#27233a");
+    private static final int COLOR_RUN_TEXT = Color.parseColor("#14532d");
+    private static final int COLOR_WARN = Color.parseColor("#b45309");
     private static final int COLOR_ERR = Color.parseColor("#fda4af");
+    private static final int COLOR_ERR_TEXT = Color.parseColor("#9f1239");
 
     private View statusDot;
     private TextView statusTitle;
@@ -76,11 +79,26 @@ public class MainActivity extends Activity implements GatewayService.StateListen
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        applyLightSystemBars();
         buildUI();
         requestNotificationPermissionIfNeeded();
 
         if (GatewayService.getState() == GatewayService.STATE_STOPPED) {
             GatewayService.startGateway(this);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyLightSystemBars() {
+        try {
+            getWindow().setStatusBarColor(COLOR_TOP);
+            getWindow().setNavigationBarColor(COLOR_BG);
+            int flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        } catch (Exception ignored) {
         }
     }
 
@@ -204,7 +222,7 @@ public class MainActivity extends Activity implements GatewayService.StateListen
         btnToggle = new Button(this);
         btnToggle.setText("启动");
         btnToggle.setAllCaps(false);
-        btnToggle.setTextColor(COLOR_BG);
+        btnToggle.setTextColor(COLOR_INK);
         btnToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         btnToggle.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         btnToggle.setPadding(dp(12), dp(4), dp(12), dp(4));
@@ -270,7 +288,7 @@ public class MainActivity extends Activity implements GatewayService.StateListen
         btnPlaceholderStart = new Button(this);
         btnPlaceholderStart.setText("启动本地网关");
         btnPlaceholderStart.setAllCaps(false);
-        btnPlaceholderStart.setTextColor(COLOR_BG);
+        btnPlaceholderStart.setTextColor(COLOR_INK);
         btnPlaceholderStart.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         btnPlaceholderStart.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         btnPlaceholderStart.setPadding(dp(22), dp(10), dp(22), dp(10));
@@ -408,9 +426,9 @@ public class MainActivity extends Activity implements GatewayService.StateListen
             case GatewayService.STATE_RUNNING:
                 statusDot.setBackground(makeBox(COLOR_ACCENT, COLOR_BORDER, 1, 5));
                 statusSub.setText("运行中 · " + GatewayService.LISTEN_HOST + ":" + GatewayService.LISTEN_PORT);
-                statusSub.setTextColor(COLOR_ACCENT);
+                statusSub.setTextColor(COLOR_RUN_TEXT);
                 btnToggle.setText("停止");
-                btnToggle.setTextColor(COLOR_BG);
+                btnToggle.setTextColor(COLOR_INK);
                 btnToggle.setBackground(makeBox(COLOR_ERR, COLOR_BORDER, 1, 4));
                 btnToggle.setEnabled(true);
 
@@ -444,9 +462,9 @@ public class MainActivity extends Activity implements GatewayService.StateListen
                 webLoaded = false;
                 statusDot.setBackground(makeBox(COLOR_ERR, COLOR_BORDER, 1, 5));
                 statusSub.setText("启动异常");
-                statusSub.setTextColor(COLOR_ERR);
+                statusSub.setTextColor(COLOR_ERR_TEXT);
                 btnToggle.setText("启动");
-                btnToggle.setTextColor(COLOR_BG);
+                btnToggle.setTextColor(COLOR_INK);
                 btnToggle.setBackground(makeBox(COLOR_ACCENT, COLOR_BORDER, 1, 4));
                 btnToggle.setEnabled(true);
 
@@ -464,7 +482,7 @@ public class MainActivity extends Activity implements GatewayService.StateListen
                 statusSub.setText("已停止 · " + GatewayService.LISTEN_HOST + ":" + GatewayService.LISTEN_PORT);
                 statusSub.setTextColor(COLOR_MUTED);
                 btnToggle.setText("启动");
-                btnToggle.setTextColor(COLOR_BG);
+                btnToggle.setTextColor(COLOR_INK);
                 btnToggle.setBackground(makeBox(COLOR_ACCENT, COLOR_BORDER, 1, 4));
                 btnToggle.setEnabled(true);
 

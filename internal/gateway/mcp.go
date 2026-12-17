@@ -237,6 +237,7 @@ func (s *Server) handleMCPToolCall(w http.ResponseWriter, r *http.Request, owner
 			writeMCPToolText(w, req.ID, "Error: "+err.Error(), true)
 			return
 		}
+		s.recordTurnUsage("mcp", res)
 		writeMCPToolText(w, req.ID, res.Text, false)
 
 	case "robin_search":
@@ -274,6 +275,7 @@ func (s *Server) handleMCPToolCall(w http.ResponseWriter, r *http.Request, owner
 			writeMCPToolText(w, req.ID, "Error: "+err.Error(), true)
 			return
 		}
+		s.recordTurnUsage("mcp", res)
 		writeMCPToolText(w, req.ID, res.Text, false)
 
 	default:

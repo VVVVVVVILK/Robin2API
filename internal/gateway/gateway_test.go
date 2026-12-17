@@ -416,6 +416,49 @@ func TestGatewayEndToEndRoutesAdminAnthropicAndManualOAuth(t *testing.T) {
 		t.Fatalf("expected current_version=v%s, got %+v", Version, updBody)
 	}
 
+	// 11. 验证 /api/admin/usage 统计与清空接口（需要管理员鉴权）
+	unauthUsage, err := http.Get(ts.URL + "/api/admin/usage?days=7")
+	if err != nil || unauthUsage.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/admin/usage, got err=%v resp=%v", err, unauthUsage)
+	}
+	unauthUsage.Body.Close()
+
+	usageGet := adminDo(http.MethodGet, "/api/admin/usage?days=7", nil)
+	if usageGet.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/admin/usage expected 200, got %d", usageGet.StatusCode)
+	}
+	var usageRep struct {
+		Days   int `json:"days"`
+		Totals struct {
+			Requests    int64 `json:"requests"`
+			TotalTokens int64 `json:"total_tokens"`
+		} `json:"totals"`
+		Recent []any `json:"recent"`
+	}
+	_ = json.NewDecoder(usageGet.Body).Decode(&usageRep)
+	usageGet.Body.Close()
+	if usageRep.Days != 7 || usageRep.Totals.Requests < 4 || usageRep.Totals.TotalTokens <= 0 || len(usageRep.Recent) < 4 {
+		t.Fatalf("expected recorded usage across OpenAI/Responses/Anthropic calls, got %+v", usageRep)
+	}
+
+	clrResp := adminDo(http.MethodPost, "/api/admin/usage/clear", nil)
+	if clrResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/admin/usage/clear expected 200, got %d", clrResp.StatusCode)
+	}
+	clrResp.Body.Close()
+
+	usageAfter := adminDo(http.MethodGet, "/api/admin/usage?days=7", nil)
+	var afterRep struct {
+		Totals struct {
+			Requests int64 `json:"requests"`
+		} `json:"totals"`
+	}
+	_ = json.NewDecoder(usageAfter.Body).Decode(&afterRep)
+	usageAfter.Body.Close()
+	if afterRep.Totals.Requests != 0 {
+		t.Fatalf("expected 0 requests after clear, got %d", afterRep.Totals.Requests)
+	}
+
 	_ = time.Second
 }
 

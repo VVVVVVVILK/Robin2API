@@ -111,6 +111,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			kw.Header().Set("X-Robin-Prefix-Cache", res.PrefixCacheState)
 			kw.Header().Set("X-Robin-Queue-Wait-Ms", strconv.FormatInt(res.QueueWaitMs, 10))
 		}
+		s.recordTurnUsage("anthropic", res)
 		s.logInfo("Anthropic", "non-stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed())
 		payload := translator.BuildAnthropicMessage(msgID, res.Model, res.Text, res.ToolCalls, res.PromptTokens, res.CompletionTokens, res.CachedTokens)
 		writeJSON(kw, http.StatusOK, payload)
@@ -173,6 +174,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	for _, frame := range sw.EmitFinish(res.ToolCalls, res.PromptTokens, res.CompletionTokens, res.CachedTokens) {
 		_ = sk.WriteChunk(frame)
 	}
+	s.recordTurnUsage("anthropic", res)
 }
 
 func writeAnthropicError(w http.ResponseWriter, status int, errType, message string) {

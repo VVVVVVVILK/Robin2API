@@ -3,17 +3,21 @@
 
   const $ = (id) => document.getElementById(id);
 
-  // 3 Craft Themes persisted in localStorage (default: cyber-dark, icon-only switcher)
+  // 3 Craft Themes persisted in localStorage (default: paper-light, icon-only switcher)
   const THEMES = [
-    { id: 'cyber-dark', icon: '☾', name: '暗夜赛博' },
-    { id: 'paper-light', icon: '☀', name: '暖纸浅色' },
-    { id: 'warm-retro', icon: '◐', name: '奶油复古' },
+    { id: 'paper-light', icon: '☀', name: '暖纸浅色', metaColor: '#ece5d5' },
+    { id: 'cyber-dark', icon: '☾', name: '暗夜赛博', metaColor: '#171629' },
+    { id: 'warm-retro', icon: '◐', name: '奶油复古', metaColor: '#f1e6c9' },
   ];
   const THEME_STORAGE_KEY = 'robin2api_theme';
 
   function applyTheme(themeId) {
     const found = THEMES.find((t) => t.id === themeId) || THEMES[0];
     document.documentElement.setAttribute('data-theme', found.id);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme && found.metaColor) {
+      metaTheme.setAttribute('content', found.metaColor);
+    }
     try { localStorage.setItem(THEME_STORAGE_KEY, found.id); } catch {}
     const btn = $('btnThemeSwitch');
     if (btn) {
@@ -39,8 +43,8 @@
     if (window.RobinAndroid) {
       document.documentElement.classList.add('is-android-webview');
     }
-    let saved = 'cyber-dark';
-    try { saved = localStorage.getItem(THEME_STORAGE_KEY) || 'cyber-dark'; } catch {}
+    let saved = 'paper-light';
+    try { saved = localStorage.getItem(THEME_STORAGE_KEY) || 'paper-light'; } catch {}
     applyTheme(saved);
     const btn = $('btnThemeSwitch');
     if (btn) {
@@ -447,6 +451,205 @@
     $('endpointList').querySelectorAll('[data-copy-ep]').forEach((b) => {
       b.onclick = () => copyText(b.dataset.copyEp, '已复制接口地址');
     });
+
+    refreshUsage();
+  }
+
+  let usageDays = 7;
+
+  function formatTok(n) {
+    const v = Number(n || 0);
+    if (v >= 1_000_000) return (v / 1_000_000).toFixed(2) + 'M';
+    if (v >= 10_000) return (v / 1_000).toFixed(1) + 'K';
+    return v.toLocaleString('zh-CN');
+  }
+
+  async function refreshUsage(daysOverride) {
+    if (daysOverride) usageDays = daysOverride;
+    try {
+      const report = await api(`/api/admin/usage?days=${usageDays}`);
+      renderUsageBoard(report);
+    } catch {
+      // 忽略暂时的统计拉取失败，不影响主概览
+    }
+  }
+
+  function renderUsageBoard(rep) {
+    if (!rep || !rep.totals) return;
+    const t = rep.totals;
+    const today = rep.today || {};
+
+    $('usageKpiReqs').textContent = formatTok(t.requests);
+    $('usageKpiReqsSub').textContent = `今日 ${formatTok(today.requests || 0)} 次 · 累计 ${formatTok(t.all_time_requests || 0)}`;
+
+    $('usageKpiIn').textContent = formatTok(t.input_tokens);
+    $('usageKpiInSub').textContent = `今日 ${formatTok(today.input_tokens || 0)}`;
+
+    $('usageKpiOut').textContent = formatTok(t.output_tokens);
+    $('usageKpiOutSub').textContent = `区间总计 ${formatTok(t.total_tokens)}`;
+
+    $('usageKpiCached').textContent = formatTok(t.cached_tokens);
+    $('usageKpiCachedSub').textContent = `命中率 ${Number(t.cache_hit_rate || 0).toFixed(1)}%`;
+
+    renderUsageChart(rep.daily || []);
+    renderUsageModels(rep.by_model || []);
+    renderUsageRecent(rep.recent || []);
+  }
+
+  function renderUsageChart(daily) {
+    const wrap = $('usageChartWrap');
+    const tip = $('usageTooltip');
+    if (tip) tip.hidden = true;
+    if (!wrap) return;
+    if (!Array.isArray(daily) || daily.length === 0) {
+      wrap.innerHTML = '<div class="usage-empty">暂无每日趋势数据</div>';
+      return;
+    }
+
+    const maxTot = Math.max(1, ...daily.map((d) => Number(d.total_tokens || 0)));
+    const W = 560;
+    const H = 180;
+    const padL = 12;
+    const padR = 12;
+    const padT = 16;
+    const padB = 26;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const n = daily.length;
+    const slotW = plotW / n;
+    const barW = Math.max(6, Math.min(24, slotW * 0.62));
+
+    const bars = [];
+    const linePts = [];
+    const labels = [];
+    const labelStep = n > 14 ? 5 : (n > 7 ? 2 : 1);
+
+    daily.forEach((d, idx) => {
+      const inTok = Number(d.input_tokens || 0);
+      const outTok = Number(d.output_tokens || 0);
+      const tot = Number(d.total_tokens || (inTok + outTok));
+      const cx = padL + slotW * idx + slotW / 2;
+      const x = cx - barW / 2;
+      const totH = tot > 0 ? Math.max(3, (tot / maxTot) * plotH) : 0;
+      const outH = tot > 0 ? (outTok / tot) * totH : 0;
+      const inH = Math.max(0, totH - outH);
+      const yTop = padT + plotH - totH;
+      const yIn = padT + plotH - inH;
+
+      linePts.push(`${cx.toFixed(1)},${yTop.toFixed(1)}`);
+
+      const shortDate = String(d.date || '').slice(5);
+      if (idx % labelStep === 0 || idx === n - 1) {
+        labels.push(`<text class="usage-svg-label" x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle">${escapeHtml(shortDate)}</text>`);
+      }
+
+      bars.push(`
+        <g class="usage-bar-col" data-idx="${idx}" tabindex="0">
+          <rect class="usage-bar-hit" x="${(padL + slotW * idx).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" fill="transparent"></rect>
+          ${inH > 0 ? `<rect class="usage-bar-in" x="${x.toFixed(1)}" y="${yIn.toFixed(1)}" width="${barW.toFixed(1)}" height="${inH.toFixed(1)}" rx="2"></rect>` : ''}
+          ${outH > 0 ? `<rect class="usage-bar-out" x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${outH.toFixed(1)}" rx="2"></rect>` : ''}
+          ${tot > 0 ? `<circle class="usage-dot" cx="${cx.toFixed(1)}" cy="${yTop.toFixed(1)}" r="2.6"></circle>` : ''}
+        </g>
+      `);
+    });
+
+    const gridLines = [0, 0.5, 1].map((r) => {
+      const gy = (padT + plotH * (1 - r)).toFixed(1);
+      return `<line class="usage-grid-line" x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}"></line>`;
+    }).join('');
+
+    wrap.innerHTML = `
+      <svg class="usage-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="每日 Token 消耗趋势图">
+        ${gridLines}
+        <polyline class="usage-trend-line" fill="none" points="${linePts.join(' ')}"></polyline>
+        ${bars.join('')}
+        ${labels.join('')}
+      </svg>
+    `;
+
+    const showTip = (idx) => {
+      const d = daily[idx];
+      if (!d || !tip) return;
+      tip.innerHTML = `<strong>${escapeHtml(d.date)}</strong> · 请求 ${d.requests || 0} 次 · 总计 ${formatTok(d.total_tokens || 0)}（输入 ${formatTok(d.input_tokens || 0)} / 输出 ${formatTok(d.output_tokens || 0)} / 缓存 ${formatTok(d.cached_tokens || 0)}）`;
+      tip.hidden = false;
+    };
+    wrap.querySelectorAll('.usage-bar-col').forEach((g) => {
+      const idx = Number(g.dataset.idx);
+      g.addEventListener('mouseenter', () => showTip(idx));
+      g.addEventListener('click', () => showTip(idx));
+      g.addEventListener('focus', () => showTip(idx));
+    });
+  }
+
+  function renderUsageModels(models) {
+    const list = $('usageModelList');
+    const cnt = $('usageModelCount');
+    if (cnt) cnt.textContent = `${models.length} 个模型`;
+    if (!list) return;
+    if (!Array.isArray(models) || models.length === 0) {
+      list.innerHTML = '<div class="usage-empty">当前时间窗内暂无模型消耗</div>';
+      return;
+    }
+    list.innerHTML = models.map((m) => {
+      const pct = Math.max(2, Math.min(100, Number(m.share_percent || 0)));
+      return `
+        <div class="usage-model-row">
+          <div class="usage-model-top">
+            <strong class="usage-model-name">${escapeHtml(m.model)}</strong>
+            <span class="usage-model-meta">${formatTok(m.total_tokens)} (${Number(m.share_percent || 0).toFixed(1)}%) · ${m.requests} 次</span>
+          </div>
+          <div class="acc-bar-track"><div class="acc-bar-fill usage-share-fill" style="width:${pct}%"></div></div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderUsageRecent(records) {
+    const list = $('usageRecentList');
+    const cnt = $('usageRecentCount');
+    if (cnt) cnt.textContent = `显示 ${records.length} / 50 条`;
+    if (!list) return;
+    if (!Array.isArray(records) || records.length === 0) {
+      list.innerHTML = '<div class="usage-empty">暂无最近调用记录</div>';
+      return;
+    }
+    list.innerHTML = records.map((r) => `
+      <div class="usage-rec-row">
+        <div class="usage-rec-main">
+          <span class="pill usage-proto-pill">${escapeHtml(String(r.protocol || 'openai').toUpperCase())}</span>
+          <strong class="usage-rec-model">${escapeHtml(r.model || '-')}</strong>
+          <span class="usage-rec-acc">${escapeHtml(r.account_label || '-')}</span>
+        </div>
+        <div class="usage-rec-nums">
+          <span>输入 ${formatTok(r.input_tokens)}</span>
+          <span>输出 ${formatTok(r.output_tokens)}</span>
+          ${Number(r.cached_tokens || 0) > 0 ? `<span class="usage-rec-cache">缓存 ${formatTok(r.cached_tokens)}</span>` : ''}
+          <span class="usage-rec-time">${escapeHtml(formatLocalTime(r.timestamp))}</span>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  if ($('usageDaysPills')) {
+    $('usageDaysPills').querySelectorAll('[data-days]').forEach((btn) => {
+      btn.onclick = () => {
+        const d = Number(btn.dataset.days || 7);
+        $('usageDaysPills').querySelectorAll('[data-days]').forEach((b) => b.classList.toggle('active', b === btn));
+        refreshUsage(d);
+      };
+    });
+  }
+  if ($('btnClearUsage')) {
+    $('btnClearUsage').onclick = async () => {
+      if (!confirm('确认清空全部 Token 消耗统计与调用明细？此操作不可撤销。')) return;
+      try {
+        await api('/api/admin/usage/clear', { method: 'POST' });
+        showToast('已清空 Token 消耗统计记录');
+        await refreshUsage();
+      } catch (err) {
+        showToast('清空失败: ' + err.message);
+      }
+    };
   }
 
   $('btnOverviewRefresh').onclick = refreshOverview;

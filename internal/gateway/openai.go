@@ -419,6 +419,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if len(res.ToolCalls) > 0 {
 			msg["tool_calls"] = res.ToolCalls
 		}
+		s.recordTurnUsage("openai", res)
 		s.logInfo("OpenAI", "chat non-stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed())
 		writeJSON(kw, http.StatusOK, map[string]any{
 			"id":      chatID,
@@ -571,6 +572,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	_ = sk.WriteChunk([]byte("data: [DONE]\n\n"))
+	s.recordTurnUsage("openai", res)
 	s.logInfo("OpenAI", "chat stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), sk.KeepaliveFlushed())
 }
 

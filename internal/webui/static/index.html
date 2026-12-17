@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="cyber-dark">
+<html lang="zh-CN" data-theme="paper-light">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#171629">
+  <meta name="theme-color" content="#ece5d5">
   <title>ROBIN2API · 控制台</title>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=DM+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;700;900&display=swap">
   <link rel="stylesheet" href="/style.css">
@@ -25,7 +25,7 @@
       </div>
       <div class="nav-right">
         <button class="nav-update-pill" id="navUpdateBadge" type="button" hidden>发现新版</button>
-        <button class="theme-switch" id="btnThemeSwitch" type="button" title="当前主题：暗夜赛博（点击切换）" aria-label="切换界面主题">☾</button>
+        <button class="theme-switch" id="btnThemeSwitch" type="button" title="当前主题：暖纸浅色（点击切换）" aria-label="切换界面主题">☀</button>
         <span class="nav-pill" id="navVersion">v1.2.0</span>
         <button class="nav-logout" id="btnLogout" type="button" hidden>退出</button>
       </div>
@@ -203,6 +203,83 @@
             <span class="ov-ep-hint">点击右侧按钮即可一键复制对应接口地址</span>
           </div>
           <div class="endpoint-list" id="endpointList"></div>
+        </section>
+
+        <!-- 底部通栏看板: Token 消耗统计（纯原生 SVG + 7/14/30天切换） -->
+        <section class="ov-endpoints-card usage-board-card" id="usageBoardCard">
+          <div class="panel-head-row usage-head">
+            <div>
+              <h3>Token 消耗统计</h3>
+              <span class="ov-ep-hint" id="usageSubHint">统计 OpenAI / Responses / Anthropic / MCP 成功调用估算 Token</span>
+            </div>
+            <div class="usage-controls">
+              <div class="usage-days-pills" id="usageDaysPills">
+                <button class="lvl-btn active" data-days="7" type="button">7 天</button>
+                <button class="lvl-btn" data-days="14" type="button">14 天</button>
+                <button class="lvl-btn" data-days="30" type="button">30 天</button>
+              </div>
+              <button class="btn-mini-badge" id="btnClearUsage" type="button">清空记录</button>
+            </div>
+          </div>
+
+          <div class="usage-kpi-grid">
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">总请求数</span>
+              <strong class="usage-kpi-val" id="usageKpiReqs">0</strong>
+              <span class="usage-kpi-sub" id="usageKpiReqsSub">今日 0 次</span>
+            </div>
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">输入 Token</span>
+              <strong class="usage-kpi-val" id="usageKpiIn">0</strong>
+              <span class="usage-kpi-sub" id="usageKpiInSub">累计 0</span>
+            </div>
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">输出 Token</span>
+              <strong class="usage-kpi-val" id="usageKpiOut">0</strong>
+              <span class="usage-kpi-sub" id="usageKpiOutSub">总计 0</span>
+            </div>
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">缓存命中 Token</span>
+              <strong class="usage-kpi-val" id="usageKpiCached">0</strong>
+              <span class="usage-kpi-sub" id="usageKpiCachedSub">命中率 0.0%</span>
+            </div>
+          </div>
+
+          <div class="usage-viz-grid">
+            <div class="usage-sub-box">
+              <div class="usage-sub-head">
+                <strong>每日消耗趋势</strong>
+                <div class="usage-legend">
+                  <span class="ul-item"><i class="ul-dot in"></i>输入</span>
+                  <span class="ul-item"><i class="ul-dot out"></i>输出</span>
+                </div>
+              </div>
+              <div class="usage-chart-wrap" id="usageChartWrap">
+                <div class="usage-empty">暂无统计数据</div>
+              </div>
+              <div class="usage-tooltip" id="usageTooltip" hidden></div>
+            </div>
+
+            <div class="usage-sub-box">
+              <div class="usage-sub-head">
+                <strong>按模型消耗占比</strong>
+                <span class="key-meta" id="usageModelCount">0 个模型</span>
+              </div>
+              <div class="usage-model-list" id="usageModelList">
+                <div class="usage-empty">暂无模型消耗记录</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="usage-recent-box">
+            <div class="usage-sub-head">
+              <strong>最近调用明细</strong>
+              <span class="key-meta" id="usageRecentCount">最多保留最近 50 条</span>
+            </div>
+            <div class="usage-recent-list" id="usageRecentList">
+              <div class="usage-empty">暂无调用明细</div>
+            </div>
+          </div>
         </section>
       </div>
     </section>
@@ -474,7 +551,7 @@
         <div class="panel-surface mobile-app-card" id="mobileAppCard">
           <h3>界面与登录</h3>
           <div class="mobile-app-actions">
-            <button class="btn-outline" id="btnMobileThemeSwitch" type="button">切换主题（暗夜赛博）</button>
+            <button class="btn-outline" id="btnMobileThemeSwitch" type="button">☀ 切换主题（暖纸浅色）</button>
             <button class="btn-badge" id="btnMobileLogout" type="button">退出管理台登录</button>
           </div>
         </div>
