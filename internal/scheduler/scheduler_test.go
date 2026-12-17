@@ -10,37 +10,87 @@ import (
 )
 
 func TestModelTierRoutingAndDeepProEligibility(t *testing.T) {
-	freeAcc := &store.AccountRecord{
-		ID: "a_free", Enabled: true, AccessToken: "tok",
-		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "free"},
+	mkAcc := func(id, status, tier string) *store.AccountRecord {
+		return &store.AccountRecord{
+			ID: id, Enabled: true, AccessToken: "tok",
+			Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: status, Tier: tier},
+		}
 	}
-	plusAcc := &store.AccountRecord{
-		ID: "a_plus", Enabled: true, AccessToken: "tok",
-		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "plus"},
-	}
-	proAcc := &store.AccountRecord{
-		ID: "a_pro", Enabled: true, AccessToken: "tok",
-		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "pro"},
-	}
-	ultraAcc := &store.AccountRecord{
-		ID: "a_ultra", Enabled: true, AccessToken: "tok",
-		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "ultra"},
+	freeAcc := mkAcc("a_free", "ok", "free")
+	plusAcc := mkAcc("a_plus", "ok", "plus")
+	unknownAcc := mkAcc("a_unknown", "unqueried", "unknown")
+	proAcc := mkAcc("a_pro", "ok", "pro")
+	ultraAcc := mkAcc("a_ultra", "ok", "ultra")
+	ultraProAcc := mkAcc("a_ultra_pro", "ok", "ultra_pro")
+
+	cases := []struct {
+		name  string
+		acc   *store.AccountRecord
+		allow map[string]bool
+	}{
+		{
+			name: "free", acc: freeAcc,
+			allow: map[string]bool{
+				"gemini-auto": true, "gemini-flash-lite": true, "gemini-hydrogen": true,
+				"gemini-neon": false, "gemini-carbon": false,
+			},
+		},
+		{
+			name: "plus", acc: plusAcc,
+			allow: map[string]bool{
+				"gemini-auto": true, "gemini-flash-lite": true, "gemini-hydrogen": true,
+				"gemini-neon": false, "gemini-carbon": false,
+			},
+		},
+		{
+			name: "unknown", acc: unknownAcc,
+			allow: map[string]bool{
+				"gemini-auto": true, "gemini-flash-lite": true, "gemini-hydrogen": true,
+				"gemini-neon": false, "gemini-carbon": false,
+			},
+		},
+		{
+			name: "pro", acc: proAcc,
+			allow: map[string]bool{
+				"gemini-auto": true, "gemini-flash-lite": true, "gemini-hydrogen": true,
+				"gemini-neon": true, "gemini-carbon": false,
+			},
+		},
+		{
+			name: "ultra", acc: ultraAcc,
+			allow: map[string]bool{
+				"gemini-auto": true, "gemini-flash-lite": true, "gemini-hydrogen": true,
+				"gemini-neon": true, "gemini-carbon": true,
+			},
+		},
+		{
+			name: "ultra_pro", acc: ultraProAcc,
+			allow: map[string]bool{
+				"gemini-auto": true, "gemini-flash-lite": true, "gemini-hydrogen": true,
+				"gemini-neon": true, "gemini-carbon": true,
+			},
+		},
 	}
 
-	if ModelRoutingAllowed(freeAcc, "gemini-neon") {
-		t.Fatal("free account must be excluded from gemini-neon")
+	for _, tc := range cases {
+		for model, want := range tc.allow {
+			if got := ModelRoutingAllowed(tc.acc, model); got != want {
+				t.Fatalf("tier=%s model=%s: got %v, want %v", tc.name, model, got, want)
+			}
+		}
 	}
-	if ModelRoutingAllowed(freeAcc, "gemini-carbon") {
-		t.Fatal("free account must be excluded from gemini-carbon")
+
+	// 手动 verified 覆盖允许放行；rejected 覆盖禁止放行
+	proVerified := mkAcc("a_pro_ver", "ok", "pro")
+	proVerified.ModelStates = map[string]store.ModelVerification{
+		"gemini-carbon": {State: "verified"},
+		"gemini-neon":   {State: "rejected"},
 	}
-	if ModelRoutingAllowed(plusAcc, "gemini-carbon") {
-		t.Fatal("plus account must be excluded from gemini-carbon")
+	if !ModelRoutingAllowed(proVerified, "gemini-carbon") {
+		t.Fatal("verified override must allow gemini-carbon")
 	}
-	if !ModelRoutingAllowed(proAcc, "gemini-carbon") {
-		t.Fatal("pro account must be eligible for gemini-carbon")
-	}
-	if !ModelRoutingAllowed(ultraAcc, "gemini-carbon") {
-		t.Fatal("ultra account must be eligible for gemini-carbon")
+	if ModelRoutingAllowed(proVerified, "gemini-neon") {
+		t.Fatal("rejected override must block gemini-neon")
 	}
 }
 

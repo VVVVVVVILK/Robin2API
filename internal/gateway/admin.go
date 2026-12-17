@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,6 +67,9 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/console/accounts/oauth/begin", s.requireAdmin(s.handleOAuthStart))
 	mux.HandleFunc("/api/console/accounts/oauth/", s.requireAdmin(s.handleOAuthFlowByID))
 	mux.HandleFunc("/api/console/accounts/", s.requireAdmin(s.handleAdminAccountByID))
+
+	mux.HandleFunc("/api/admin/update", s.requireAdmin(s.handleAdminUpdateStatus))
+	mux.HandleFunc("/api/admin/update/check", s.requireAdmin(s.handleAdminUpdateCheck))
 }
 
 func (s *Server) getSession(r *http.Request) (*adminSession, bool) {
@@ -311,7 +315,7 @@ func (s *Server) handleAdminModelsRefresh(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// handleAdminModelsRules updates disabled_models and custom model_aliases.
+// handleAdminModelsRules updates disabled_models, custom model_aliases, and per-model model_efforts.
 func (s *Server) handleAdminModelsRules(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPatch && r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
@@ -320,6 +324,7 @@ func (s *Server) handleAdminModelsRules(w http.ResponseWriter, r *http.Request) 
 	var body struct {
 		DisabledModels *[]string          `json:"disabled_models"`
 		ModelAliases   *map[string]string `json:"model_aliases"`
+		ModelEfforts   *map[string]string `json:"model_efforts"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_PAYLOAD_NOT_JSON"}})
@@ -344,12 +349,41 @@ func (s *Server) handleAdminModelsRules(w http.ResponseWriter, r *http.Request) 
 				k = strings.TrimSpace(k)
 				v = strings.TrimSpace(v)
 				if k != "" && v != "" && len(k) <= 64 {
-					if _, ok := engine.CanonicalModel(v); ok {
-						clean[k] = v
+					targetBase, targetEffort := engine.SplitModelEffortSuffix(v)
+					if spec, ok := engine.CanonicalModel(targetBase); ok {
+						if !spec.Reasoning && targetEffort != "" {
+							continue
+						}
+						if targetEffort != "" {
+							clean[k] = spec.ID + "@" + targetEffort
+						} else {
+							clean[k] = spec.ID
+						}
 					}
 				}
 			}
 			cfg.ModelAliases = clean
+		}
+		if body.ModelEfforts != nil {
+			clean := make(map[string]string, len(*body.ModelEfforts))
+			for k, v := range *body.ModelEfforts {
+				spec, ok := engine.CanonicalModel(k)
+				if !ok || !spec.Reasoning {
+					continue
+				}
+				tv := strings.TrimSpace(v)
+				if tv == "" {
+					continue
+				}
+				if norm, ok := engine.NormalizeEffortValue(tv); ok {
+					clean[spec.ID] = norm
+				}
+			}
+			if len(clean) == 0 {
+				cfg.ModelEfforts = nil
+			} else {
+				cfg.ModelEfforts = clean
+			}
 		}
 		return nil
 	})
@@ -357,11 +391,12 @@ func (s *Server) handleAdminModelsRules(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_MODEL_RULE_ERR", "message": err.Error()}})
 		return
 	}
-	s.logInfo("Models", "已更新模型规则 (禁用=%d, 别名=%d)", len(updated.DisabledModels), len(updated.ModelAliases))
+	s.logInfo("Models", "已更新模型规则 (禁用=%d, 别名=%d, 思考配置=%d)", len(updated.DisabledModels), len(updated.ModelAliases), len(updated.ModelEfforts))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
 		"disabled_models": updated.DisabledModels,
 		"model_aliases":   updated.ModelAliases,
+		"model_efforts":   updated.ModelEfforts,
 		"models":          s.computeActiveModels(true),
 	})
 }
@@ -466,9 +501,10 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		QueueWaitMs             *int    `json:"queue_wait_ms"`
 		QueueMaxPending         *int    `json:"queue_max_pending"`
 		DowngradeBackoffRetries *int    `json:"downgrade_backoff_retries"`
-		PrefixCacheEnabled      *bool   `json:"prefix_cache_enabled"`
-		NativeYoutubeEnabled    *bool   `json:"native_youtube_enabled"`
-		OutboundProxy           *string `json:"outbound_proxy"`
+		PrefixCacheEnabled      *bool              `json:"prefix_cache_enabled"`
+		NativeYoutubeEnabled    *bool              `json:"native_youtube_enabled"`
+		OutboundProxy           *string            `json:"outbound_proxy"`
+		ModelEfforts            *map[string]string `json:"model_efforts"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&patch); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_PAYLOAD_NOT_JSON"}})
@@ -502,6 +538,23 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if patch.OutboundProxy != nil {
 			cfg.OutboundProxy = strings.TrimSpace(*patch.OutboundProxy)
+		}
+		if patch.ModelEfforts != nil {
+			clean := make(map[string]string, len(*patch.ModelEfforts))
+			for k, v := range *patch.ModelEfforts {
+				spec, ok := engine.CanonicalModel(k)
+				if !ok || !spec.Reasoning {
+					continue
+				}
+				if norm, ok := engine.NormalizeEffortValue(v); ok {
+					clean[spec.ID] = norm
+				}
+			}
+			if len(clean) == 0 {
+				cfg.ModelEfforts = nil
+			} else {
+				cfg.ModelEfforts = clean
+			}
 		}
 		return nil
 	})
@@ -597,6 +650,104 @@ func (s *Server) handleAdminKeyByID(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handleAdminUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	if s.Updater == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"current_version": "v" + Version, "latest_version": "v" + Version, "has_update": false, "enabled": false})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.Updater.CachedStatus())
+}
+
+func (s *Server) handleAdminUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	if s.Updater == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"current_version": "v" + Version, "latest_version": "v" + Version, "has_update": false, "enabled": false})
+		return
+	}
+	st := s.Updater.Check(r.Context(), true)
+	if st.HasUpdate {
+		s.logInfo("Update", "手动检查更新：发现新版本 %s（当前 %s）", st.LatestVersion, st.CurrentVersion)
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+// StartUpgradeReprobeIfNeeded 在检测到版本覆盖升级（ROBIN_UPGRADE_REPROBE=1 或 state.json 版本变更）
+// 或存在未确认套餐等级的启用账号时，延迟 1.5 秒于后台静默重新探活订阅/配额并清理旧版 rejected 缓存。
+func (s *Server) StartUpgradeReprobeIfNeeded(ctx context.Context) {
+	if s == nil || s.Engine == nil || s.Engine.Store == nil {
+		return
+	}
+	prevVer := s.Engine.Store.LastRunVersion()
+	forceEnv := strings.TrimSpace(os.Getenv("ROBIN_UPGRADE_REPROBE")) == "1"
+	versionChanged := prevVer != "" && prevVer != Version
+	isUpgrade := forceEnv || versionChanged
+
+	accs := s.Engine.Store.ListAccounts()
+	targets := make([]*store.AccountRecord, 0, len(accs))
+	for _, acc := range accs {
+		if acc == nil || !acc.Enabled || (acc.AccessToken == "" && acc.RefreshToken == "") {
+			continue
+		}
+		if isUpgrade || acc.Subscription.Status != "ok" || acc.Subscription.ConfirmedTier() == "unknown" {
+			targets = append(targets, acc)
+		}
+	}
+	_ = s.Engine.Store.SetLastRunVersion(Version)
+	if len(targets) == 0 {
+		return
+	}
+
+	// 版本升级时先清理旧版残留的 rejected 模型拦截标记（保留 verified），防止升级后误判无资格。
+	if isUpgrade {
+		for _, acc := range targets {
+			_, _ = s.Engine.Store.UpdateAccount(acc.ID, func(a *store.AccountRecord) error {
+				for k, ms := range a.ModelStates {
+					if ms.State == "rejected" {
+						delete(a.ModelStates, k)
+					}
+				}
+				return nil
+			})
+		}
+	}
+
+	go func() {
+		timer := time.NewTimer(1500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		s.logInfo("Upgrade", "检测到版本升级或未确认套餐账号（prev=%s -> cur=%s），后台静默重新探活 %d 个账号...", prevVer, Version, len(targets))
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 3)
+		for _, acc := range targets {
+			wg.Add(1)
+			go func(a *store.AccountRecord) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				defer func() { <-sem }()
+				probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				defer cancel()
+				_, _, _ = s.refreshSingleAccount(probeCtx, a.ID, a.Email)
+			}(acc)
+		}
+		wg.Wait()
+	}()
+}
+
 func (s *Server) handleAdminRefreshAll(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
@@ -662,10 +813,24 @@ func (s *Server) refreshSingleAccount(ctx context.Context, accID, email string) 
 	sub, subErr := s.Engine.RPC.FetchSubscription(ctx, tok)
 	quota, quotaErr := s.Engine.RPC.FetchUsageInfo(ctx, tok)
 	_, _ = s.Engine.Store.UpdateAccount(accID, func(a *store.AccountRecord) error {
-		if sub.Status != "" {
+		if sub.Status == "ok" {
 			a.Subscription = sub
+			// 探测确认套餐后清理历史遗留的 rejected 模型拦截标记（保留 verified），避免覆盖升级卡死。
+			for k, ms := range a.ModelStates {
+				if ms.State == "rejected" {
+					delete(a.ModelStates, k)
+				}
+			}
+		} else if sub.Status != "" {
+			// 若此前已有确认有效的套餐等级，网络抖动导致的探测失败绝不将其降级覆盖为 unknown/free。
+			if a.Subscription.Status != "ok" {
+				a.Subscription = sub
+			} else {
+				a.Subscription.LastAttemptAt = sub.LastAttemptAt
+				a.Subscription.ErrorCode = sub.ErrorCode
+			}
 		}
-		if quota.Status != "" {
+		if quota.Status == "ok" || (quota.Status != "" && a.Quota.Status != "ok") {
 			a.Quota = quota
 		}
 		return nil

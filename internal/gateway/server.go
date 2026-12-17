@@ -12,16 +12,18 @@ import (
 	"github.com/vilk/robin2api/internal/engine"
 	"github.com/vilk/robin2api/internal/logging"
 	"github.com/vilk/robin2api/internal/store"
+	"github.com/vilk/robin2api/internal/updater"
 	"github.com/vilk/robin2api/internal/webui"
 )
 
 // Version 为 Robin2API 当前发布版本号。
-const Version = "1.1.0"
+const Version = "1.2.0"
 
 // Server 统一提供 OpenAI、Responses、Anthropic Messages、MCP、管理台 API 与内嵌网页端。
 type Server struct {
 	Engine       *engine.Engine
 	Logger       *logging.Logger
+	Updater      *updater.Checker
 	StartedAt    time.Time
 	UserInfoURL  string // optional override for tests
 	ProxyTestURL string // optional override for tests
@@ -49,9 +51,14 @@ func NewServerWithLogger(eng *engine.Engine, logger *logging.Logger) *Server {
 	if logger == nil {
 		logger = logging.New("info", 600)
 	}
+	var updClient *http.Client
+	if eng != nil && eng.Dialer != nil {
+		updClient = eng.Dialer.NewHTTPClient(updater.DefaultRequestTimeout, nil)
+	}
 	s := &Server{
 		Engine:    eng,
 		Logger:    logger,
+		Updater:   updater.NewChecker(Version, updater.ResolveRepoFromEnv(), updClient, logger),
 		StartedAt: time.Now(),
 		sessions:  make(map[string]*adminSession),
 		flows:     make(map[string]*managedOAuthFlow),
@@ -72,7 +79,7 @@ func NewServerWithLogger(eng *engine.Engine, logger *logging.Logger) *Server {
 	if err == nil {
 		fileSrv := http.FileServer(http.FS(staticFS))
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/api/console/") || r.URL.Path == "/mcp" {
+			if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/api/console/") || strings.HasPrefix(r.URL.Path, "/api/admin/") || r.URL.Path == "/mcp" {
 				writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_ROUTE_MISSING"}})
 				return
 			}

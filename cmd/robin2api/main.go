@@ -211,6 +211,13 @@ func runServe(args []string) error {
 		logger.Warn("Startup", "首次启动：请打开浏览器访问 http://%s/ 直接设置初始管理员密码", addr)
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	if srv.Updater != nil {
+		srv.Updater.StartBackgroundCheck(bgCtx, 5*time.Second)
+	}
+	srv.StartUpgradeReprobeIfNeeded(bgCtx)
+
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
@@ -230,6 +237,7 @@ func runServe(args []string) error {
 		}
 	case sig := <-sigCh:
 		logger.Info("Startup", "收到退出信号 (%v)，正在优雅关闭服务与出站连接...", sig)
+		bgCancel()
 		srv.CloseFlows()
 		eng.Shutdown()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

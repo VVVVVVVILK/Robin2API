@@ -187,7 +187,9 @@
   async function checkAuth() {
     try {
       const status = await api('/api/console/auth/status');
-      $('navVersion').textContent = 'v' + (status.version || '1.1.0');
+      const verTag = 'v' + (status.version || '1.2.0');
+      $('navVersion').textContent = verTag;
+      if ($('setCurrentVersion')) $('setCurrentVersion').textContent = verTag;
       if (status.authenticated) {
         csrfToken = status.csrf_token || '';
         enterConsole();
@@ -207,6 +209,8 @@
     $('appView').style.display = 'none';
     $('tabBar').hidden = true;
     $('btnLogout').hidden = true;
+    if ($('navUpdateBadge')) $('navUpdateBadge').hidden = true;
+    if ($('mobileUpdateBanner')) $('mobileUpdateBanner').hidden = true;
     if ($('mobileBottomNav')) $('mobileBottomNav').hidden = true;
     $('setupBox').hidden = !needsSetup;
     $('loginBox').hidden = needsSetup;
@@ -231,6 +235,8 @@
         refreshLogs();
       }
     }, 3000);
+    fetchUpdateStatus();
+    setTimeout(fetchUpdateStatus, 6500);
   }
 
   // First-Run Setup & Login
@@ -731,7 +737,37 @@
     }
 
     const disabledSet = new Set(settings.disabled_models || []);
-    grid.innerHTML = models.map((m) => `
+    const modelEfforts = settings.model_efforts || {};
+    const effortOptions = [
+      { value: '', label: '默认（high）' },
+      { value: 'none', label: 'none（关闭思考）' },
+      { value: 'low', label: 'low（低）' },
+      { value: 'medium', label: 'medium（中）' },
+      { value: 'high', label: 'high（高，上游默认）' },
+    ];
+    grid.innerHTML = models.map((m) => {
+      let effortHtml = '';
+      if (!m.alias_of) {
+        if (m.reasoning) {
+          const curVal = modelEfforts[m.id] || '';
+          const opts = effortOptions.map((o) => `<option value="${o.value}"${curVal === o.value ? ' selected' : ''}>${o.label}</option>`).join('');
+          effortHtml = `
+            <div class="model-effort-row">
+              <label class="model-effort-label" for="effort-${escapeHtml(m.id)}">思考档位</label>
+              <select class="model-effort-select" id="effort-${escapeHtml(m.id)}" data-effort-model="${escapeHtml(m.id)}">${opts}</select>
+            </div>`;
+        } else {
+          effortHtml = `
+            <div class="model-effort-row">
+              <label class="model-effort-label">思考档位</label>
+              <select class="model-effort-select" disabled><option value="">自动（不可选）</option></select>
+            </div>`;
+        }
+      } else {
+        const effLabel = m.reasoning ? (m.default_reasoning_effort || 'high') : '自动';
+        effortHtml = `<div class="key-meta">生效思考档位：<strong>${escapeHtml(effLabel)}</strong></div>`;
+      }
+      return `
       <article class="model-card ${m.disabled ? 'is-disabled' : ''}">
         <div class="model-card-head">
           <span class="model-id">${escapeHtml(m.id)}</span>
@@ -743,13 +779,15 @@
         <div class="pill-row">
           <span class="pill tier-dark">${Math.round((m.context_window || 128000) / 1000)}K 上下文</span>
           <span class="pill tier-pro">可用账号：${m.eligible_accounts}</span>
-          ${m.reasoning ? '<span class="pill">支持思考</span>' : ''}
+          ${m.reasoning ? '<span class="pill">支持思考</span>' : '<span class="pill">智能路由</span>'}
           ${m.alias_of ? `<span class="pill tier-badge">别名 → ${escapeHtml(m.alias_of)}</span>` : ''}
           ${m.disabled ? '<span class="pill tier-badge">已禁用</span>' : ''}
         </div>
         <div class="key-meta">订阅门槛: ${escapeHtml(m.tier_requirement || '')}</div>
+        ${effortHtml}
       </article>
-    `).join('');
+      `;
+    }).join('');
 
     grid.querySelectorAll('[data-copy-model]').forEach((b) => {
       b.onclick = () => copyText(b.dataset.copyModel, '已复制模型 ID: ' + b.dataset.copyModel);
@@ -769,6 +807,43 @@
         } catch (err) { showToast('更新规则失败: ' + err.message); }
       };
     });
+    grid.querySelectorAll('[data-effort-model]').forEach((sel) => {
+      sel.onchange = async () => {
+        const id = sel.dataset.effortModel;
+        const val = sel.value;
+        const next = Object.assign({}, overview?.settings?.model_efforts || {});
+        if (!val) {
+          delete next[id];
+        } else {
+          next[id] = val;
+        }
+        sel.disabled = true;
+        try {
+          await api('/api/console/models/rules', {
+            method: 'PATCH',
+            body: JSON.stringify({ model_efforts: next }),
+          });
+          showToast(`已更新 ${id} 思考档位：${val || '默认（high）'}`);
+          await refreshOverview();
+        } catch (err) {
+          showToast('保存思考档位失败: ' + err.message);
+          sel.disabled = false;
+        }
+      };
+    });
+
+    // Sync alias target selector with currently eligible canonical models
+    const aliasSelect = $('aliasToSelect');
+    if (aliasSelect) {
+      const prevVal = aliasSelect.value;
+      const baseModels = models.filter((m) => !m.alias_of);
+      if (baseModels.length > 0) {
+        aliasSelect.innerHTML = baseModels.map((m) => `<option value="${escapeHtml(m.id)}">→ ${escapeHtml(m.id)}</option>`).join('');
+        if (baseModels.some((m) => m.id === prevVal)) {
+          aliasSelect.value = prevVal;
+        }
+      }
+    }
 
     // Render custom aliases
     const aliases = settings.model_aliases || {};
@@ -1068,6 +1143,115 @@
   if ($('btnQuotaDialogX')) $('btnQuotaDialogX').onclick = () => $('quotaDetailDialog').close();
 
   // Settings Save + Proxy Test + Change Password
+  let latestUpdateStatus = null;
+
+  function openExternalLink(url) {
+    if (!url || url === '#') return;
+    if (window.RobinAndroid && typeof window.RobinAndroid.openExternalUrl === 'function') {
+      window.RobinAndroid.openExternalUrl(url);
+      return;
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  function renderUpdateStatus(st) {
+    if (!st) return;
+    latestUpdateStatus = st;
+    if ($('setCurrentVersion') && st.current_version) {
+      $('setCurrentVersion').textContent = st.current_version;
+    }
+    const hasUpd = Boolean(st.has_update && st.latest_version);
+    const navBadge = $('navUpdateBadge');
+    const mobBanner = $('mobileUpdateBanner');
+    const openBtn = $('btnOpenUpdateModal');
+    const metaEl = $('updateCheckMeta');
+
+    if (navBadge) {
+      navBadge.hidden = !hasUpd;
+      if (hasUpd) navBadge.textContent = '发现新版 ' + st.latest_version;
+    }
+    if (mobBanner) {
+      mobBanner.hidden = !hasUpd;
+      if (hasUpd && $('mobileUpdateText')) {
+        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.0'}）`;
+      }
+    }
+    if (openBtn) {
+      openBtn.hidden = !hasUpd;
+      if (hasUpd) openBtn.textContent = `查看 ${st.latest_version} ↗`;
+    }
+    if (metaEl) {
+      if (!st.enabled) {
+        metaEl.textContent = '已禁用在线更新检查';
+      } else if (hasUpd) {
+        metaEl.textContent = `发现新版本 ${st.latest_version}`;
+      } else if (st.checked_at) {
+        metaEl.textContent = `已是最新版本（上次检查：${formatLocalTime(st.checked_at)}）`;
+      } else {
+        metaEl.textContent = '后台静默检查中...';
+      }
+    }
+  }
+
+  function openUpdateModal(st) {
+    const data = st || latestUpdateStatus;
+    if (!data) return;
+    $('updateModalTitle').textContent = data.has_update ? `发现新版本 ${data.latest_version}` : '当前已是最新版本';
+    $('updateCurVer').textContent = data.current_version || 'v1.2.0';
+    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.0';
+    const pubText = data.published_at ? `发布时间：${formatLocalTime(data.published_at)}` : '';
+    const titleText = data.release_name ? `${data.release_name}` : '';
+    $('updateReleaseMeta').textContent = [titleText, pubText].filter(Boolean).join(' · ') || (data.repo || '');
+    $('updateReleaseNotes').textContent = (data.release_notes && data.release_notes.trim())
+      ? data.release_notes.trim()
+      : '请点击下方「前往下载」查看 GitHub Release 完整更新说明与安装包。';
+    const dlBtn = $('btnUpdateDownload');
+    dlBtn.onclick = () => openExternalLink(data.release_url || data.repo_url || 'https://github.com/VVVVVVVILK/Robin2API/releases');
+    if (!$('updateDialog').open) {
+      $('updateDialog').showModal();
+    }
+  }
+
+  async function fetchUpdateStatus() {
+    try {
+      const st = await api('/api/admin/update');
+      renderUpdateStatus(st);
+    } catch {
+      // 静默忽略，不影响主界面使用
+    }
+  }
+
+  if ($('navUpdateBadge')) $('navUpdateBadge').onclick = () => openUpdateModal();
+  if ($('btnMobileUpdateView')) $('btnMobileUpdateView').onclick = () => openUpdateModal();
+  if ($('btnOpenUpdateModal')) $('btnOpenUpdateModal').onclick = () => openUpdateModal();
+  if ($('btnCloseUpdateModal')) $('btnCloseUpdateModal').onclick = () => $('updateDialog').close();
+  if ($('btnUpdateDialogX')) $('btnUpdateDialogX').onclick = () => $('updateDialog').close();
+  if ($('btnCheckUpdate')) {
+    $('btnCheckUpdate').onclick = async () => {
+      const btn = $('btnCheckUpdate');
+      btn.disabled = true;
+      btn.textContent = '检查中...';
+      try {
+        const st = await api('/api/admin/update/check', { method: 'POST' });
+        renderUpdateStatus(st);
+        if (st.has_update) {
+          openUpdateModal(st);
+        } else if (st.throttled) {
+          showToast('检查过于频繁，请 30 秒后再试');
+        } else if (!st.enabled) {
+          showToast('更新检查已通过环境变量关闭');
+        } else {
+          showToast(`当前 ${st.current_version} 已是最新版本`);
+        }
+      } catch (err) {
+        showToast('检查更新失败: ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '检查更新 ↻';
+      }
+    };
+  }
+
   $('btnSaveSettings').onclick = async () => {
     try {
       await api('/api/console/settings', {

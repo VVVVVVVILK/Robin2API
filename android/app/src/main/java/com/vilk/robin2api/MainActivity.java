@@ -7,6 +7,8 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -40,6 +42,9 @@ import android.widget.Toast;
 public class MainActivity extends Activity implements GatewayService.StateListener {
 
     private static final int REQ_POST_NOTIFICATIONS = 1001;
+    private static final String PREFS_RUNTIME = "robin2api_runtime";
+    private static final String KEY_WEB_VER_CODE = "web_version_code";
+    private static final String KEY_WEB_VER_NAME = "web_version_name";
 
     private static final int COLOR_BG = Color.parseColor("#171629");
     private static final int COLOR_TOP = Color.parseColor("#1f1d34");
@@ -65,6 +70,8 @@ public class MainActivity extends Activity implements GatewayService.StateListen
     private Button btnPlaceholderStart;
 
     private boolean webLoaded = false;
+    private boolean upgradedWebCacheCleared = false;
+    private long appVersionCode = 0L;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -289,6 +296,7 @@ public class MainActivity extends Activity implements GatewayService.StateListen
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         s.setCacheMode(WebSettings.LOAD_NO_CACHE);
         s.setTextZoom(100);
+        clearWebCacheOnUpgradeIfNeeded(wv);
 
         wv.addJavascriptInterface(new AndroidBridge(), "RobinAndroid");
 
@@ -410,7 +418,11 @@ public class MainActivity extends Activity implements GatewayService.StateListen
                 webView.setVisibility(View.VISIBLE);
                 if (!webLoaded) {
                     webLoaded = true;
-                    webView.loadUrl(GatewayService.BASE_URL + "/");
+                    String url = GatewayService.BASE_URL + "/";
+                    if (upgradedWebCacheCleared && appVersionCode > 0) {
+                        url = GatewayService.BASE_URL + "/?v=" + appVersionCode;
+                    }
+                    webView.loadUrl(url);
                 }
                 break;
 
@@ -466,6 +478,29 @@ public class MainActivity extends Activity implements GatewayService.StateListen
         }
     }
 
+    private void clearWebCacheOnUpgradeIfNeeded(WebView wv) {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            long curCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
+            String curName = pi.versionName != null ? pi.versionName : "";
+            appVersionCode = curCode;
+
+            SharedPreferences prefs = getSharedPreferences(PREFS_RUNTIME, MODE_PRIVATE);
+            long prevCode = prefs.getLong(KEY_WEB_VER_CODE, -1L);
+            String prevName = prefs.getString(KEY_WEB_VER_NAME, "");
+            if (prevCode != curCode || !curName.equals(prevName)) {
+                // 仅清理旧版 WebView 磁盘缓存，完整保留登录 Cookie、localStorage 及 filesDir 下的用户配置与凭据
+                wv.clearCache(true);
+                upgradedWebCacheCleared = true;
+                prefs.edit()
+                        .putLong(KEY_WEB_VER_CODE, curCode)
+                        .putString(KEY_WEB_VER_NAME, curName)
+                        .apply();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private class AndroidBridge {
         @JavascriptInterface
         public void copyText(String text) {
@@ -477,6 +512,11 @@ public class MainActivity extends Activity implements GatewayService.StateListen
             if (url != null && !url.trim().isEmpty()) {
                 runOnUiThread(() -> openInSystemBrowser(url.trim()));
             }
+        }
+
+        @JavascriptInterface
+        public boolean isAndroidApp() {
+            return true;
         }
     }
 }

@@ -21,9 +21,10 @@ type responsesReq struct {
 	Input         any              `json:"input"`
 	Tools         []map[string]any `json:"tools,omitempty"`
 	ToolChoice    any              `json:"tool_choice,omitempty"`
-	Text          map[string]any   `json:"text,omitempty"`
-	Reasoning     map[string]any   `json:"reasoning,omitempty"`
-	ThinkingLevel *int             `json:"thinking_level,omitempty"`
+	Text            map[string]any   `json:"text,omitempty"`
+	ReasoningEffort any              `json:"reasoning_effort,omitempty"`
+	Reasoning       map[string]any   `json:"reasoning,omitempty"`
+	ThinkingLevel   *int             `json:"thinking_level,omitempty"`
 	Stream        bool             `json:"stream"`
 	Store         *bool            `json:"store,omitempty"`
 	User          string           `json:"user,omitempty"`
@@ -57,7 +58,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "ROBIN_PAYLOAD_NOT_JSON", "malformed JSON request")
 		return
 	}
-	spec, validModel, disabledModel := s.resolveRequestedModel(req.Model)
+	spec, suffixEffort, validModel, disabledModel := s.resolveRequestedModel(req.Model)
 	if disabledModel {
 		writeOpenAIError(w, http.StatusForbidden, "invalid_request_error", "ROBIN_MODEL_BLOCKED", "model is disabled in gateway rules: "+req.Model)
 		return
@@ -66,13 +67,17 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "ROBIN_MODEL_UNSUPPORTED", "unsupported model: "+req.Model)
 		return
 	}
+	if eligErr := s.Engine.CheckModelEligibility(spec.ID); eligErr != nil {
+		writeTurnError(w, eligErr)
+		return
+	}
 	if req.NativeYoutube && !s.Engine.Store.Settings().NativeYoutubeEnabled {
 		writeOpenAIError(w, http.StatusForbidden, "invalid_request_error", "ROBIN_YOUTUBE_DISABLED", "native_youtube is disabled in gateway settings")
 		return
 	}
 
-	effort, _ := req.Reasoning["effort"].(string)
-	thinkLvl, err := engine.ResolveThinkingLevel(req.ThinkingLevel, effort)
+	effort := extractReasoningEffort(req.ReasoningEffort, req.Reasoning)
+	thinkLvl, err := s.resolveEffectiveThinking(spec, suffixEffort, req.ThinkingLevel, effort)
 	if err != nil {
 		writeTurnError(w, err)
 		return
@@ -170,7 +175,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			kw.Header().Set("X-Robin-Prefix-Cache", res.PrefixCacheState)
 			kw.Header().Set("X-Robin-Queue-Wait-Ms", strconv.FormatInt(res.QueueWaitMs, 10))
 		}
-		s.logInfo("Responses", "non-stream ok model=%s dur=%dms finish=%s calls=%d keepalive=%v", res.Model, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed())
+		s.logInfo("Responses", "non-stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed())
 		writeJSON(kw, http.StatusOK, buildResponsesPayload(respID, msgID, created, res))
 		return
 	}

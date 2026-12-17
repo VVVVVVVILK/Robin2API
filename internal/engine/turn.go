@@ -81,6 +81,71 @@ func CanonicalModel(raw string) (ModelSpec, bool) {
 	return spec, ok
 }
 
+// DefaultUpstreamEffort 表示上游支持思考模型的默认思考强度标签。
+const DefaultUpstreamEffort = "high"
+
+// NormalizeEffortValue 将思考强度字符串归一化为规范标签（none | low | medium | high）。
+// 非法值或空字符串返回 ("", false)。
+func NormalizeEffortValue(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none", "off", "minimal", "0":
+		return "none", true
+	case "low", "1":
+		return "low", true
+	case "medium":
+		return "medium", true
+	case "high", "xhigh", "2":
+		return "high", true
+	default:
+		return "", false
+	}
+}
+
+// EffortToThinkingLevel 将规范或原始思考强度字符串映射为上游 thinking_level（0 / 1 / 2）。
+func EffortToThinkingLevel(effort string) (int, bool) {
+	norm, ok := NormalizeEffortValue(effort)
+	if !ok {
+		return 0, false
+	}
+	switch norm {
+	case "none":
+		return 0, true
+	case "low":
+		return 1, true
+	case "medium", "high":
+		return 2, true
+	default:
+		return 2, true
+	}
+}
+
+// SplitModelEffortSuffix 解析模型名末尾的思考强度后缀（优先匹配 `@<effort>`，兼容 `-low/-medium/-high/-off/-none`）。
+// 仅当末尾确实为合法思考档位时才剥离并返回规范档位；不合法后缀保持原模型名不变。
+func SplitModelEffortSuffix(raw string) (string, string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", ""
+	}
+	if idx := strings.LastIndexByte(s, '@'); idx > 0 && idx < len(s)-1 {
+		base := strings.TrimSpace(s[:idx])
+		if effort, ok := NormalizeEffortValue(s[idx+1:]); ok && base != "" {
+			return base, effort
+		}
+		return s, ""
+	}
+	if idx := strings.LastIndexByte(s, '-'); idx > 0 && idx < len(s)-1 {
+		tail := strings.ToLower(strings.TrimSpace(s[idx+1:]))
+		switch tail {
+		case "low", "medium", "high", "off", "none":
+			base := strings.TrimSpace(s[:idx])
+			if effort, ok := NormalizeEffortValue(tail); ok && base != "" {
+				return base, effort
+			}
+		}
+	}
+	return s, ""
+}
+
 // ResolveThinkingLevel 将思考强度参数归一化到 0..2 档位。
 func ResolveThinkingLevel(explicit *int, effort string) (int, error) {
 	if explicit != nil {
@@ -92,19 +157,57 @@ func ResolveThinkingLevel(explicit *int, effort string) (int, error) {
 		}
 		return *explicit, nil
 	}
-	if effort != "" {
-		switch strings.ToLower(strings.TrimSpace(effort)) {
-		case "none", "minimal", "off", "0":
-			return 0, nil
-		case "low":
-			return 1, nil
-		case "medium", "high", "xhigh":
-			return 2, nil
-		default:
-			// 兼容客户端传入的非标数值或 "auto"
-			return 2, nil
+	if strings.TrimSpace(effort) != "" {
+		if lvl, ok := EffortToThinkingLevel(effort); ok {
+			return lvl, nil
+		}
+		// 兼容客户端传入的非标数值或 "auto"
+		return 2, nil
+	}
+	return 2, nil
+}
+
+// ResolveEffectiveThinkingLevel 按四级优先级解析单次请求的最终思考档位：
+// 1. 模型名 @<effort> / -<effort> 后缀（最高优先级）
+// 2. 请求参数（thinking_level / reasoning_effort / reasoning.effort）
+// 3. 控制台该模型下拉框配置（settings.ModelEfforts[spec.ID]）
+// 4. 兜底默认（high / 2）
+// 当 spec.Reasoning 为 false（如 gemini-auto）时，始终忽略全部思考档位并返回 0。
+func ResolveEffectiveThinkingLevel(spec ModelSpec, suffixEffort string, reqExplicit *int, reqEffort string, configuredEffort string) (int, error) {
+	if !spec.Reasoning {
+		return 0, nil
+	}
+	// 无论优先级如何，显式传入异步 Deep Think（3）或非法越界 thinking_level 仍做参数拦截。
+	if reqExplicit != nil {
+		if *reqExplicit == 3 {
+			return 0, &TurnError{Code: "ROBIN_DEEP_THINK_UNSUPPORTED", Status: 422, Message: "asynchronous deep think (3) is unsupported"}
+		}
+		if *reqExplicit < 0 || *reqExplicit > 4 {
+			return 0, &TurnError{Code: "ROBIN_THINK_LEVEL_INVALID", Status: 400, Message: "thinking_level must be 0..4"}
 		}
 	}
+	// 1. 模型名后缀（最高优先级）
+	if strings.TrimSpace(suffixEffort) != "" {
+		if lvl, ok := EffortToThinkingLevel(suffixEffort); ok {
+			return lvl, nil
+		}
+	}
+	// 2. 请求参数
+	if reqExplicit != nil {
+		return *reqExplicit, nil
+	}
+	if strings.TrimSpace(reqEffort) != "" {
+		if lvl, ok := EffortToThinkingLevel(reqEffort); ok {
+			return lvl, nil
+		}
+	}
+	// 3. 控制台按模型独立配置
+	if strings.TrimSpace(configuredEffort) != "" {
+		if lvl, ok := EffortToThinkingLevel(configuredEffort); ok {
+			return lvl, nil
+		}
+	}
+	// 4. 兜底默认（high / 2）
 	return 2, nil
 }
 
@@ -150,17 +253,20 @@ type TurnRequest struct {
 
 // TurnResult 保存单轮生成的最终输出与统计信息。
 type TurnResult struct {
-	Model            string
-	AccountID        string
-	Text             string
-	ToolCalls        []toolproto.ParsedToolCall
-	FinishReason     string // "stop" | "tool_calls"
-	PromptTokens     int
-	CachedTokens     int
-	CompletionTokens int
-	PrefixCacheState string // "hit" | "seed" | "miss" | "fallback" | "bypass"
-	QueueWaitMs      int64
-	ConversationID   string
+	Model                  string
+	AccountID              string
+	Text                   string
+	ToolCalls              []toolproto.ParsedToolCall
+	FinishReason           string // "stop" | "tool_calls"
+	PromptTokens           int
+	CachedTokens           int
+	CompletionTokens       int
+	PrefixCacheState       string // "hit" | "seed" | "miss" | "fallback" | "bypass"
+	QueueWaitMs            int64
+	ConversationID         string
+	ThoughtBytes           int
+	ThoughtsPresent        bool
+	EffectiveThinkingLevel int
 }
 
 // Engine 负责编排账号凭据、HTTP/2 代理传输、前缀缓存、准入排队、图片上传与重试调度。
@@ -278,6 +384,48 @@ func (e *Engine) EnsureValidAccessToken(ctx context.Context, accountID string) (
 	return toks.AccessToken, nil
 }
 
+// CheckModelEligibility 检查当前账号池是否至少存在一个具备目标模型调用资格的启用账号。
+// 当账号池存在启用账号但无满足套餐要求的账号时，返回清晰的 403 中文错误，避免盲目发往上游。
+func (e *Engine) CheckModelEligibility(model string) *TurnError {
+	if e.Pool.HasEligibleAccount(model) {
+		return nil
+	}
+	hasEnabled := false
+	for _, acc := range e.Store.ListAccounts() {
+		if acc != nil && acc.Enabled && (acc.AccessToken != "" || acc.RefreshToken != "") {
+			hasEnabled = true
+			break
+		}
+	}
+	if !hasEnabled {
+		return &TurnError{
+			Code:    "ROBIN_POOL_EMPTY",
+			Status:  503,
+			Message: "当前账号池暂无可用账号，请先在控制台添加并启用 Google 账号",
+		}
+	}
+	switch model {
+	case "gemini-carbon":
+		return &TurnError{
+			Code:    "ROBIN_MODEL_TIER_REQUIRED",
+			Status:  403,
+			Message: "当前账号池无 Ultra 资格账号，无法调用 gemini-carbon",
+		}
+	case "gemini-neon":
+		return &TurnError{
+			Code:    "ROBIN_MODEL_TIER_REQUIRED",
+			Status:  403,
+			Message: "当前账号池无 Pro / Ultra 资格账号，无法调用 gemini-neon",
+		}
+	default:
+		return &TurnError{
+			Code:    "ROBIN_MODEL_TIER_REQUIRED",
+			Status:  403,
+			Message: fmt.Sprintf("当前账号池无可用资格账号，无法调用 %s", model),
+		}
+	}
+}
+
 // ExecuteTurn 执行完整一轮对话请求，包含准入排队、会话粘滞、前缀缓存、瞬时降级退避、空响应重试与多账号故障切换。
 func (e *Engine) ExecuteTurn(ctx context.Context, req TurnRequest) (*TurnResult, error) {
 	spec, ok := CanonicalModel(req.Model)
@@ -285,6 +433,13 @@ func (e *Engine) ExecuteTurn(ctx context.Context, req TurnRequest) (*TurnResult,
 		return nil, &TurnError{Code: "ROBIN_MODEL_UNSUPPORTED", Status: 400, Message: "unsupported model: " + req.Model}
 	}
 	req.Model = spec.ID
+	if !spec.Reasoning {
+		// gemini-auto 始终禁用思考档位（上游省略字段 47/48，走 smartModelSelection）。
+		req.ThinkingLevel = 0
+	}
+	if eligErr := e.CheckModelEligibility(req.Model); eligErr != nil {
+		return nil, eligErr
+	}
 
 	// 占用账号槽位前先拉取远程图片，避免慢下载阻塞并发配额。
 	if len(req.Images) > 0 {
@@ -583,6 +738,8 @@ func (e *Engine) runSingleAttempt(
 		observedAttr     string
 		modelCompleted   bool
 		lastShape        wire.OutputShape
+		maxThoughtBytes  int
+		sawThoughts      bool
 		lastDowngrade    *uint64
 		lastFallback     *uint64
 		verifiedModel    bool
@@ -749,6 +906,12 @@ readLoop:
 					modelCompleted = true
 				}
 				lastShape = gf.Shape
+				if gf.Shape.ThoughtsPresent || gf.Shape.ThoughtBytes > 0 {
+					sawThoughts = true
+					if gf.Shape.ThoughtBytes > maxThoughtBytes {
+						maxThoughtBytes = gf.Shape.ThoughtBytes
+					}
+				}
 				if pq := oauth.DecodePassiveQuota(gf.ParsedClientFields); pq != nil {
 					passiveQuota = pq
 				}
@@ -1022,17 +1185,20 @@ readLoop:
 	}
 
 	return &TurnResult{
-		Model:            spec.ID,
-		AccountID:        acc.ID,
-		Text:             finalText,
-		ToolCalls:        toolCalls,
-		FinishReason:     finishReason,
-		PromptTokens:     promptTokens,
-		CachedTokens:     cachedTokens,
-		CompletionTokens: completionTokens,
-		PrefixCacheState: prefixState,
-		QueueWaitMs:      queueWaitMs,
-		ConversationID:   lastConvID,
+		Model:                  spec.ID,
+		AccountID:              acc.ID,
+		Text:                   finalText,
+		ToolCalls:              toolCalls,
+		FinishReason:           finishReason,
+		PromptTokens:           promptTokens,
+		CachedTokens:           cachedTokens,
+		CompletionTokens:       completionTokens,
+		PrefixCacheState:       prefixState,
+		QueueWaitMs:            queueWaitMs,
+		ConversationID:         lastConvID,
+		ThoughtBytes:           maxThoughtBytes,
+		ThoughtsPresent:        sawThoughts,
+		EffectiveThinkingLevel: req.ThinkingLevel,
 	}, nil
 }
 

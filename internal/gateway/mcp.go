@@ -167,19 +167,34 @@ func (s *Server) handleMCPToolCall(w http.ResponseWriter, r *http.Request, owner
 		if modelStr == "" {
 			modelStr = "gemini-neon"
 		}
-		thinkLvl := 2
+		spec, suffixEffort, validModel, disabledModel := s.resolveRequestedModel(modelStr)
+		if disabledModel {
+			writeMCPToolText(w, req.ID, "Error: model is disabled in gateway rules: "+modelStr, true)
+			return
+		}
+		if !validModel {
+			writeMCPToolText(w, req.ID, "Error: unsupported model: "+modelStr, true)
+			return
+		}
+		if eligErr := s.Engine.CheckModelEligibility(spec.ID); eligErr != nil {
+			writeMCPToolText(w, req.ID, "Error: "+eligErr.Error(), true)
+			return
+		}
+		var explicitThink *int
+		reqEffort := ""
 		if rawT, ok := params.Arguments["effort"]; ok {
 			switch tv := rawT.(type) {
 			case float64:
 				iv := int(tv)
-				if resolved, err := engine.ResolveThinkingLevel(&iv, ""); err == nil {
-					thinkLvl = resolved
-				}
+				explicitThink = &iv
 			case string:
-				if resolved, err := engine.ResolveThinkingLevel(nil, tv); err == nil {
-					thinkLvl = resolved
-				}
+				reqEffort = tv
 			}
+		}
+		thinkLvl, err := s.resolveEffectiveThinking(spec, suffixEffort, explicitThink, reqEffort)
+		if err != nil {
+			writeMCPToolText(w, req.ID, "Error: "+err.Error(), true)
+			return
 		}
 		var imgs []*media.ImageInput
 		if rawImgs, ok := params.Arguments["attachments"].([]any); ok {
@@ -210,7 +225,7 @@ func (s *Server) handleMCPToolCall(w http.ResponseWriter, r *http.Request, owner
 		res, err := s.Engine.ExecuteTurn(r.Context(), engine.TurnRequest{
 			OwnerID:       ownerID,
 			Partition:     "mcp",
-			Model:         modelStr,
+			Model:         spec.ID,
 			ThinkingLevel: thinkLvl,
 			Messages:      msgs,
 			SystemPrompt:  sysPrompt,
@@ -238,11 +253,17 @@ func (s *Server) handleMCPToolCall(w http.ResponseWriter, r *http.Request, owner
 		msgs = append(msgs, cache.ChatMessage{Role: "user", Content: keyword})
 		pol, _ := toolproto.CompilePolicy(nil, "none")
 		sysPrompt, fullPrompt, _ := assembleTurnPrompt(msgs, pol, nil)
+		searchSpec, searchSuffix, _, _ := s.resolveRequestedModel("gemini-neon")
+		if eligErr := s.Engine.CheckModelEligibility(searchSpec.ID); eligErr != nil {
+			writeMCPToolText(w, req.ID, "Error: "+eligErr.Error(), true)
+			return
+		}
+		searchThink, _ := s.resolveEffectiveThinking(searchSpec, searchSuffix, nil, "")
 		res, err := s.Engine.ExecuteTurn(r.Context(), engine.TurnRequest{
 			OwnerID:       ownerID,
 			Partition:     "mcp",
-			Model:         "gemini-neon",
-			ThinkingLevel: 2,
+			Model:         searchSpec.ID,
+			ThinkingLevel: searchThink,
 			Messages:      msgs,
 			SystemPrompt:  sysPrompt,
 			FullPrompt:    fullPrompt,

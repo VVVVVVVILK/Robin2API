@@ -1246,6 +1246,140 @@ code {
 .model-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .model-id { font-size: 15px; font-weight: 700; }
 .model-card-actions { display: flex; gap: 6px; }
+.section-sub {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-soft, var(--panel-muted));
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.section-sub code {
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 11px;
+}
+.model-effort-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  max-width: 100%;
+  min-width: 0;
+}
+.model-effort-label {
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.model-effort-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  border: 2px solid var(--border);
+  background: var(--bg);
+  color: var(--ink);
+  padding: 6px 8px;
+  font-size: 12px;
+  box-sizing: border-box;
+}
+.model-effort-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* GitHub Release 更新提醒（顶栏徽章 / 手机横幅 / 弹窗 / 设置卡片） */
+.nav-update-pill {
+  border: 2px solid var(--border);
+  background: var(--accent);
+  color: #171629;
+  font-size: 11px;
+  font-weight: 800;
+  padding: 5px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 2px 2px 0 var(--shadow);
+}
+.nav-update-pill:hover { transform: translate(-1px, -1px); }
+.mobile-update-banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin: 8px 12px 0;
+  border: 2px solid var(--border);
+  background: var(--surface);
+  box-shadow: 3px 3px 0 var(--shadow);
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+}
+.mub-text {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mub-btn { flex-shrink: 0; }
+.update-settings-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.update-settings-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.update-modal .update-ver-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 4px 0 6px;
+}
+.update-modal .update-arrow { font-weight: 800; color: var(--accent); }
+.update-modal .update-meta {
+  font-size: 11px;
+  color: var(--panel-muted);
+  margin: 0 0 8px;
+  word-break: break-word;
+}
+.update-modal .update-notes {
+  text-align: left;
+  background: var(--bg);
+  color: var(--ink);
+  border: 2px solid var(--border);
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  max-height: 34vh;
+  overflow-y: auto;
+  margin: 0 0 12px;
+}
+.update-fallback-tip {
+  margin: 10px 0 0;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--panel-muted);
+  text-align: left;
+}
+html.is-android-webview .mobile-update-banner:not([hidden]) {
+  display: flex;
+}
 .alias-panel { margin-top: 18px; }
 .alias-form {
   display: grid;
@@ -1661,7 +1795,9 @@ html.is-android-webview .toast-banner {
   .hero { display: none !important; }
   /* 手机浏览器下顶部保留极简单行栏，隐藏桌面 Tab 栏与版本号 */
   .top .tab-bar,
-  .top #navVersion { display: none !important; }
+  .top #navVersion,
+  .top #navUpdateBadge { display: none !important; }
+  .mobile-update-banner:not([hidden]) { display: flex; }
   .nav {
     width: calc(100% - 20px);
     min-height: 48px;

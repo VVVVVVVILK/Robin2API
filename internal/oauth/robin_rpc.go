@@ -38,6 +38,26 @@ func IsDeepExcludedTier(tier string) bool {
 	return tier == "free" || tier == "plus"
 }
 
+// ConfirmedTier 返回账号已确认的规范订阅等级（free | plus | pro | ultra | unknown）。
+// 探测失败、缺失或尚未探测时统一视为 unknown；ultra_pro 归入 ultra。
+func (s SubscriptionInfo) ConfirmedTier() string {
+	if s.Status != "" && s.Status != "ok" {
+		return "unknown"
+	}
+	switch strings.ToLower(strings.TrimSpace(s.Tier)) {
+	case "free":
+		return "free"
+	case "plus":
+		return "plus"
+	case "pro":
+		return "pro"
+	case "ultra", "ultra_pro":
+		return "ultra"
+	default:
+		return "unknown"
+	}
+}
+
 // IsConfirmedFree 判断账号是否已确认属于免费档位。
 func (s SubscriptionInfo) IsConfirmedFree() bool {
 	return s.Source == "official" && s.RPC == "GetUserStatus" && s.Status == "ok" && s.Tier == "free"

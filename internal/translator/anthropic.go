@@ -14,14 +14,17 @@ import (
 
 // AnthropicRequest is the parsed, Robin2API-normalized form of POST /v1/messages.
 type AnthropicRequest struct {
-	Model         string
-	Stream        bool
-	ThinkingLevel int
-	Messages      []cache.ChatMessage
-	Images        []*media.ImageInput
-	Tools         []toolproto.ToolDeclaration
-	ToolChoice    any
-	SessionUser   string
+	Model                 string
+	Stream                bool
+	ThinkingLevel         int
+	ThinkingExplicit      bool
+	ExplicitThinkingLevel *int
+	ReasoningEffort       string
+	Messages              []cache.ChatMessage
+	Images                []*media.ImageInput
+	Tools                 []toolproto.ToolDeclaration
+	ToolChoice            any
+	SessionUser           string
 }
 
 // ParseAnthropicRequest decodes an Anthropic Messages API request body and converts
@@ -38,15 +41,41 @@ func ParseAnthropicRequest(raw []byte, maxImages int) (*AnthropicRequest, error)
 	stream, _ := body["stream"].(bool)
 
 	thinkLevel := 2
+	thinkingExplicit := false
+	var explicitThinkPtr *int
+	reasoningEffort := ""
+	if rawTL, ok := body["thinking_level"].(float64); ok {
+		iv := int(rawTL)
+		explicitThinkPtr = &iv
+		thinkingExplicit = true
+		thinkLevel = iv
+	}
+	if re, ok := body["reasoning_effort"].(string); ok && strings.TrimSpace(re) != "" {
+		reasoningEffort = strings.TrimSpace(re)
+	} else if rObj, ok := body["reasoning"].(map[string]any); ok {
+		if re, ok := rObj["effort"].(string); ok && strings.TrimSpace(re) != "" {
+			reasoningEffort = strings.TrimSpace(re)
+		}
+	}
 	if thinkObj, ok := body["thinking"].(map[string]any); ok {
 		typ, _ := thinkObj["type"].(string)
 		switch strings.ToLower(strings.TrimSpace(typ)) {
 		case "disabled":
 			thinkLevel = 0
+			thinkingExplicit = true
+			if explicitThinkPtr == nil {
+				v := 0
+				explicitThinkPtr = &v
+			}
 		case "enabled", "adaptive":
 			thinkLevel = 2
 			if bt, ok := thinkObj["budget_tokens"].(float64); ok && bt > 0 && bt <= 2048 {
 				thinkLevel = 1
+			}
+			thinkingExplicit = true
+			if explicitThinkPtr == nil {
+				v := thinkLevel
+				explicitThinkPtr = &v
 			}
 		}
 	}
@@ -133,31 +162,40 @@ func ParseAnthropicRequest(raw []byte, maxImages int) (*AnthropicRequest, error)
 	}
 
 	return &AnthropicRequest{
-		Model:         model,
-		Stream:        stream,
-		ThinkingLevel: thinkLevel,
-		Messages:      msgs,
-		Images:        imgs,
-		Tools:         tools,
-		ToolChoice:    toolChoice,
-		SessionUser:   strings.TrimSpace(sessionUser),
+		Model:                 model,
+		Stream:                stream,
+		ThinkingLevel:         thinkLevel,
+		ThinkingExplicit:      thinkingExplicit,
+		ExplicitThinkingLevel: explicitThinkPtr,
+		ReasoningEffort:       reasoningEffort,
+		Messages:              msgs,
+		Images:                imgs,
+		Tools:                 tools,
+		ToolChoice:            toolChoice,
+		SessionUser:           strings.TrimSpace(sessionUser),
 	}, nil
 }
 
-// resolveAnthropicModel 保留本网关模型名，并将 Claude 系列默认模型名映射至对应档位。
+// resolveAnthropicModel 保留本网关模型名（含 @<effort> 后缀），并将 Claude 系列默认模型名映射至对应档位。
 func resolveAnthropicModel(raw string) string {
 	if raw == "" {
 		return "gemini-neon"
 	}
-	low := strings.ToLower(raw)
+	base := raw
+	suffix := ""
+	if idx := strings.LastIndexByte(raw, '@'); idx > 0 && idx < len(raw)-1 {
+		base = strings.TrimSpace(raw[:idx])
+		suffix = raw[idx:]
+	}
+	low := strings.ToLower(base)
 	if strings.HasPrefix(low, "claude-") {
 		if strings.Contains(low, "haiku") {
-			return "gemini-hydrogen"
+			return "gemini-hydrogen" + suffix
 		}
 		if strings.Contains(low, "opus") {
-			return "gemini-carbon"
+			return "gemini-carbon" + suffix
 		}
-		return "gemini-neon"
+		return "gemini-neon" + suffix
 	}
 	return raw
 }

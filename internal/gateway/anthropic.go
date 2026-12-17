@@ -47,13 +47,22 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	spec, validModel, disabledModel := s.resolveRequestedModel(parsed.Model)
+	spec, suffixEffort, validModel, disabledModel := s.resolveRequestedModel(parsed.Model)
 	if disabledModel {
 		writeAnthropicError(w, http.StatusForbidden, "invalid_request_error", "model is disabled in gateway rules: "+parsed.Model)
 		return
 	}
 	if !validModel {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "unsupported model: "+parsed.Model)
+		return
+	}
+	if eligErr := s.Engine.CheckModelEligibility(spec.ID); eligErr != nil {
+		writeAnthropicTurnError(w, eligErr)
+		return
+	}
+	thinkLvl, err := s.resolveEffectiveThinking(spec, suffixEffort, parsed.ExplicitThinkingLevel, parsed.ReasoningEffort)
+	if err != nil {
+		writeAnthropicTurnError(w, err)
 		return
 	}
 	policy, err := toolproto.CompilePolicy(parsed.Tools, parsed.ToolChoice)
@@ -74,7 +83,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		Partition:     "anthropic",
 		SessionHint:   firstSessionHint(r, parsed.SessionUser),
 		Model:         spec.ID,
-		ThinkingLevel: parsed.ThinkingLevel,
+		ThinkingLevel: thinkLvl,
 		Messages:      parsed.Messages,
 		SystemPrompt:  sysPrompt,
 		FullPrompt:    fullPrompt,
@@ -102,7 +111,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			kw.Header().Set("X-Robin-Prefix-Cache", res.PrefixCacheState)
 			kw.Header().Set("X-Robin-Queue-Wait-Ms", strconv.FormatInt(res.QueueWaitMs, 10))
 		}
-		s.logInfo("Anthropic", "non-stream ok model=%s dur=%dms finish=%s calls=%d keepalive=%v", res.Model, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed())
+		s.logInfo("Anthropic", "non-stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed())
 		payload := translator.BuildAnthropicMessage(msgID, res.Model, res.Text, res.ToolCalls, res.PromptTokens, res.CompletionTokens, res.CachedTokens)
 		writeJSON(kw, http.StatusOK, payload)
 		return

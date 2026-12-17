@@ -24,8 +24,9 @@
         <button class="tab-btn" data-tab="settings" type="button">系统设置</button>
       </div>
       <div class="nav-right">
+        <button class="nav-update-pill" id="navUpdateBadge" type="button" hidden>发现新版</button>
         <button class="theme-switch" id="btnThemeSwitch" type="button" title="当前主题：暗夜赛博（点击切换）" aria-label="切换界面主题">☾</button>
-        <span class="nav-pill" id="navVersion">v1.1.0</span>
+        <span class="nav-pill" id="navVersion">v1.2.0</span>
         <button class="nav-logout" id="btnLogout" type="button" hidden>退出</button>
       </div>
     </nav>
@@ -68,6 +69,11 @@
 
   <!-- 主控制台（6 个独立单页 Tab） -->
   <main id="appView" hidden>
+    <!-- 手机端 / Android WebView 发现新版轻量横幅 -->
+    <div class="mobile-update-banner" id="mobileUpdateBanner" hidden>
+      <div class="mub-text" id="mobileUpdateText">发现新版本可用</div>
+      <button class="btn-mini-accent mub-btn" id="btnMobileUpdateView" type="button">查看更新</button>
+    </div>
 
     <!-- TAB 1: 系统概览（紧凑一屏全览） -->
     <section class="tab-panel active" id="tab-overview">
@@ -291,6 +297,7 @@
         <div class="section-head">
           <div>
             <h2>模型列表</h2>
+            <p class="section-sub">支持通过控制台下拉框、请求参数 <code>reasoning_effort</code> / <code>thinking_level</code> 或「模型名@档位」指定思考强度（上游「中 / 高」均映射为扩展思考档 2）。</p>
           </div>
           <div class="head-actions">
             <button class="btn-accent" id="btnRefreshModels" type="button">刷新模型目录 ↻</button>
@@ -432,6 +439,19 @@
         </div>
         <p class="save-toast" id="settingsToast" hidden></p>
 
+        <div class="panel-surface pw-card update-settings-card">
+          <div class="update-settings-head">
+            <div>
+              <h3>软件版本与更新检查</h3>
+              <p class="key-meta">当前版本：<strong id="setCurrentVersion">v1.2.0</strong> · <span id="updateCheckMeta">尚未检查更新</span></p>
+            </div>
+            <div class="update-settings-actions">
+              <button class="btn-outline" id="btnCheckUpdate" type="button">检查更新 ↻</button>
+              <button class="btn-accent" id="btnOpenUpdateModal" type="button" hidden>查看新版本 ↗</button>
+            </div>
+          </div>
+        </div>
+
         <div class="panel-surface pw-card">
           <h3>修改管理员登录密码</h3>
           <form id="changePwForm" class="pw-grid">
@@ -559,6 +579,27 @@
         <button class="btn-accent" id="btnQuotaModalRefresh" type="button">立即刷新额度 ↻</button>
         <button class="close-ticket" id="btnCloseQuotaModal" type="button">关闭</button>
       </div>
+    </div>
+  </dialog>
+
+  <!-- 弹窗：软件更新详情 -->
+  <dialog id="updateDialog">
+    <div class="ticket update-modal">
+      <button class="dialog-close-x" id="btnUpdateDialogX" type="button" aria-label="关闭弹窗">×</button>
+      <div class="ticket-icon">✦</div>
+      <h2 id="updateModalTitle">发现新版本</h2>
+      <div class="update-ver-row">
+        <span class="pill" id="updateCurVer">v1.2.0</span>
+        <span class="update-arrow">→</span>
+        <span class="pill tier-pro" id="updateLatestVer">v1.2.0</span>
+      </div>
+      <p class="update-meta" id="updateReleaseMeta"></p>
+      <pre class="update-notes" id="updateReleaseNotes">暂无更新说明。</pre>
+      <div class="ticket-actions">
+        <button class="btn-accent" id="btnUpdateDownload" type="button">前往下载 ↗</button>
+        <button class="close-ticket" id="btnCloseUpdateModal" type="button">稍后再说</button>
+      </div>
+      <p class="update-fallback-tip">提示：安卓覆盖安装后如遇调用报错或套餐显示异常，请卸载旧版后重新安装新版并重新添加账号即可恢复。</p>
     </div>
   </dialog>
 

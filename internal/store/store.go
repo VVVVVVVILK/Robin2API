@@ -96,6 +96,7 @@ type Settings struct {
 	OAuthClientSecret       string            `json:"oauth_client_secret,omitempty"`
 	DisabledModels          []string          `json:"disabled_models,omitempty"`
 	ModelAliases            map[string]string `json:"model_aliases,omitempty"`
+	ModelEfforts            map[string]string `json:"model_efforts,omitempty"`
 }
 
 // QuotaEvent records a recent quota/tier probe change or anomaly for the Overview panel.
@@ -119,6 +120,7 @@ type AuditEvent struct {
 // PersistedState is the root JSON schema saved atomically to disk.
 type PersistedState struct {
 	Version           int                       `json:"version"`
+	LastRunVersion    string                    `json:"last_run_version,omitempty"`
 	AdminPasswordSalt string                    `json:"admin_password_salt"`
 	AdminPasswordHash string                    `json:"admin_password_hash"`
 	Settings          Settings                  `json:"settings"`
@@ -201,6 +203,24 @@ func Open(dir string, envAdminPassword string) (*Store, error) {
 	if s.state.APIKeys == nil {
 		s.state.APIKeys = make(map[string]*APIKeyRecord)
 	}
+	// 向后兼容旧版 state.json：补齐空 map 防止空指针，完整保留原有 accounts / api_keys / subscription 数据。
+	for _, acc := range s.state.Accounts {
+		if acc == nil {
+			continue
+		}
+		if acc.ModelStates == nil {
+			acc.ModelStates = make(map[string]ModelVerification)
+		}
+		if acc.Subscription.Status == "" && acc.Subscription.Tier == "" {
+			acc.Subscription = oauth.SubscriptionInfo{Source: "unknown", Status: "unqueried", Tier: "unknown"}
+		}
+		if acc.Terms.Status == "" {
+			acc.Terms = oauth.TermsInfo{Status: "unknown"}
+		}
+		if acc.Quota.Status == "" {
+			acc.Quota = oauth.QuotaInfo{Source: "unknown", Provider: "robin-native", Status: "unqueried"}
+		}
+	}
 	normalizeSettings(&s.state.Settings)
 	if envAdminPassword != "" {
 		s.setAdminPasswordLocked(strings.TrimSpace(envAdminPassword))
@@ -239,6 +259,28 @@ func (s *Store) InitialPassword() string {
 	return s.initPass
 }
 
+// LastRunVersion returns the gateway version string recorded on the previous successful run.
+func (s *Store) LastRunVersion() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.state.LastRunVersion
+}
+
+// SetLastRunVersion records the current gateway version string to state.json.
+func (s *Store) SetLastRunVersion(ver string) error {
+	ver = strings.TrimSpace(ver)
+	if ver == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.LastRunVersion == ver {
+		return nil
+	}
+	s.state.LastRunVersion = ver
+	return s.saveLocked()
+}
+
 // DataDir returns the resolved state directory path.
 func (s *Store) DataDir() string {
 	return s.dir
@@ -273,6 +315,50 @@ func normalizeSettings(cfg *Settings) {
 	if cfg.DowngradeBackoffRetries < 0 || cfg.DowngradeBackoffRetries > 2 {
 		cfg.DowngradeBackoffRetries = 0
 	}
+	if len(cfg.ModelEfforts) > 0 {
+		clean := make(map[string]string, len(cfg.ModelEfforts))
+		for k, v := range cfg.ModelEfforts {
+			mk := strings.TrimSpace(k)
+			if mk == "" || mk == "gemini-auto" {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "none", "off", "minimal", "0":
+				clean[mk] = "none"
+			case "low", "1":
+				clean[mk] = "low"
+			case "medium":
+				clean[mk] = "medium"
+			case "high", "xhigh", "2":
+				clean[mk] = "high"
+			}
+		}
+		if len(clean) == 0 {
+			cfg.ModelEfforts = nil
+		} else {
+			cfg.ModelEfforts = clean
+		}
+	}
+}
+
+func cloneSettings(src Settings) Settings {
+	dst := src
+	if len(src.DisabledModels) > 0 {
+		dst.DisabledModels = append([]string(nil), src.DisabledModels...)
+	}
+	if len(src.ModelAliases) > 0 {
+		dst.ModelAliases = make(map[string]string, len(src.ModelAliases))
+		for k, v := range src.ModelAliases {
+			dst.ModelAliases[k] = v
+		}
+	}
+	if len(src.ModelEfforts) > 0 {
+		dst.ModelEfforts = make(map[string]string, len(src.ModelEfforts))
+		for k, v := range src.ModelEfforts {
+			dst.ModelEfforts[k] = v
+		}
+	}
+	return dst
 }
 
 func (s *Store) setAdminPasswordLocked(password string) {
@@ -310,24 +396,24 @@ func (s *Store) ChangeAdminPassword(newPassword string) error {
 func (s *Store) Settings() Settings {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.state.Settings
+	return cloneSettings(s.state.Settings)
 }
 
 // UpdateSettings validates, applies, and persists updated gateway settings.
 func (s *Store) UpdateSettings(mut func(*Settings) error) (Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.state.Settings
+	next := cloneSettings(s.state.Settings)
 	if err := mut(&next); err != nil {
-		return s.state.Settings, err
+		return cloneSettings(s.state.Settings), err
 	}
 	normalizeSettings(&next)
 	s.state.Settings = next
 	s.appendAuditLocked("settings.updated", "", "")
 	if err := s.saveLocked(); err != nil {
-		return s.state.Settings, err
+		return cloneSettings(s.state.Settings), err
 	}
-	return next, nil
+	return cloneSettings(next), nil
 }
 
 // UpsertAccount inserts or updates a Google account record by subject or target ID.
@@ -367,7 +453,7 @@ func (s *Store) UpsertAccount(rec *AccountRecord) (*AccountRecord, error) {
 		if rec.ExpiresAt > 0 {
 			existing.ExpiresAt = rec.ExpiresAt
 		}
-		if rec.Subscription.Status != "" {
+		if rec.Subscription.Status == "ok" || (rec.Subscription.Status != "" && existing.Subscription.Status != "ok") {
 			existing.Subscription = rec.Subscription
 		}
 		if rec.Terms.Status != "" {
@@ -401,7 +487,11 @@ func (s *Store) UpsertAccount(rec *AccountRecord) (*AccountRecord, error) {
 		rec.ModelStates = make(map[string]ModelVerification)
 	}
 	if rec.Subscription.Status == "" {
-		rec.Subscription = oauth.SubscriptionInfo{Source: "unknown", Status: "unqueried", Tier: "unknown"}
+		if strings.TrimSpace(rec.Subscription.Tier) == "" {
+			rec.Subscription = oauth.SubscriptionInfo{Source: "unknown", Status: "unqueried", Tier: "unknown"}
+		} else {
+			rec.Subscription.Status = "unqueried"
+		}
 	}
 	if rec.Terms.Status == "" {
 		rec.Terms = oauth.TermsInfo{Status: "unknown"}

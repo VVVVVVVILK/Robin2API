@@ -1,6 +1,8 @@
 package store
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -68,5 +70,70 @@ func TestStoreLifecycleAndPersistence(t *testing.T) {
 	views := s2.PublicAccounts()
 	if len(views) != 1 || views[0].Email != "demo@example.com" {
 		t.Fatalf("expected 1 persisted account, got %+v", views)
+	}
+}
+
+func TestStoreLegacyStateBackwardCompatibility(t *testing.T) {
+	dir := t.TempDir()
+	// 模拟 v1.0.0 旧版 state.json（缺少 model_efforts、last_run_version、model_states、disabled_models）
+	legacyJSON := `{
+  "version": 1,
+  "admin_password_salt": "abcd",
+  "admin_password_hash": "efgh",
+  "settings": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "accounts": {
+    "acc_old": {
+      "id": "acc_old",
+      "email": "pro-legacy@example.com",
+      "subject": "sub_old",
+      "label": "Old Pro",
+      "enabled": true,
+      "access_token": "at_old",
+      "refresh_token": "rt_old",
+      "subscription": {
+        "source": "official",
+        "rpc": "GetUserStatus",
+        "status": "ok",
+        "tier": "pro"
+      }
+    }
+  },
+  "api_keys": {
+    "key_old": {
+      "id": "key_old",
+      "name": "旧密钥",
+      "prefix": "vk-old",
+      "hash": "hashval"
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy state.json: %v", err)
+	}
+	s, err := Open(dir, "")
+	if err != nil {
+		t.Fatalf("Open legacy state failed: %v", err)
+	}
+	acc, ok := s.GetAccount("acc_old")
+	if !ok {
+		t.Fatal("legacy account must be preserved")
+	}
+	if acc.Subscription.Tier != "pro" || acc.Subscription.Status != "ok" {
+		t.Fatalf("legacy Pro subscription must not be clobbered: %+v", acc.Subscription)
+	}
+	if acc.ModelStates == nil {
+		t.Fatal("legacy account ModelStates must be initialized non-nil")
+	}
+	if len(s.ListAPIKeys()) != 1 {
+		t.Fatalf("legacy api_keys must be preserved, got %d", len(s.ListAPIKeys()))
+	}
+	if err := s.SetLastRunVersion("1.2.0"); err != nil {
+		t.Fatalf("SetLastRunVersion: %v", err)
+	}
+	if s.LastRunVersion() != "1.2.0" {
+		t.Fatalf("expected LastRunVersion=1.2.0, got %q", s.LastRunVersion())
 	}
 }

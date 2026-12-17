@@ -437,3 +437,70 @@ func TestEnginePostToolIdlePriorityOverPostTextIdle(t *testing.T) {
 		t.Fatalf("expected fast postToolIdleGrace instead of postTextIdleGrace, elapsed=%v", elapsed)
 	}
 }
+
+func TestSplitModelEffortSuffixAndFourTierPriority(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantBase string
+		wantEff  string
+	}{
+		{"gemini-neon@none", "gemini-neon", "none"},
+		{"gemini-neon@off", "gemini-neon", "none"},
+		{"gemini-neon@minimal", "gemini-neon", "none"},
+		{"gemini-neon@0", "gemini-neon", "none"},
+		{"gemini-neon@low", "gemini-neon", "low"},
+		{"gemini-neon@1", "gemini-neon", "low"},
+		{"gemini-neon@medium", "gemini-neon", "medium"},
+		{"gemini-carbon@high", "gemini-carbon", "high"},
+		{"gemini-carbon@xhigh", "gemini-carbon", "high"},
+		{"gemini-carbon@2", "gemini-carbon", "high"},
+		{"gemini-neon-low", "gemini-neon", "low"},
+		{"gemini-neon-medium", "gemini-neon", "medium"},
+		{"gemini-neon-high", "gemini-neon", "high"},
+		{"gemini-neon-off", "gemini-neon", "none"},
+		{"gemini-neon-none", "gemini-neon", "none"},
+		{"gemini-flash-lite", "gemini-flash-lite", ""},
+		{"gemini-neon@invalid", "gemini-neon@invalid", ""},
+		{"gemini-auto", "gemini-auto", ""},
+	}
+	for _, tc := range cases {
+		base, eff := SplitModelEffortSuffix(tc.raw)
+		if base != tc.wantBase || eff != tc.wantEff {
+			t.Fatalf("SplitModelEffortSuffix(%q) = (%q, %q), want (%q, %q)", tc.raw, base, eff, tc.wantBase, tc.wantEff)
+		}
+	}
+
+	neon, _ := CanonicalModel("gemini-neon")
+	autoSpec, _ := CanonicalModel("gemini-auto")
+	intPtr := func(v int) *int { return &v }
+
+	// 4. 兜底默认 high -> 2
+	if lvl, err := ResolveEffectiveThinkingLevel(neon, "", nil, "", ""); err != nil || lvl != 2 {
+		t.Fatalf("tier 4 default: got (%d, %v), want (2, nil)", lvl, err)
+	}
+	// 3. 控制台配置覆盖默认
+	if lvl, err := ResolveEffectiveThinkingLevel(neon, "", nil, "", "low"); err != nil || lvl != 1 {
+		t.Fatalf("tier 3 console: got (%d, %v), want (1, nil)", lvl, err)
+	}
+	// 2. 请求参数覆盖控制台配置
+	if lvl, err := ResolveEffectiveThinkingLevel(neon, "", nil, "none", "low"); err != nil || lvl != 0 {
+		t.Fatalf("tier 2 reqEffort: got (%d, %v), want (0, nil)", lvl, err)
+	}
+	if lvl, err := ResolveEffectiveThinkingLevel(neon, "", intPtr(0), "", "high"); err != nil || lvl != 0 {
+		t.Fatalf("tier 2 explicit thinking_level: got (%d, %v), want (0, nil)", lvl, err)
+	}
+	// 1. 模型名 @<effort> 后缀覆盖请求参数与控制台配置
+	if lvl, err := ResolveEffectiveThinkingLevel(neon, "low", intPtr(0), "none", "high"); err != nil || lvl != 1 {
+		t.Fatalf("tier 1 suffix: got (%d, %v), want (1, nil)", lvl, err)
+	}
+	// 3 (异步 Deep Think) 继续返回 422
+	if _, err := ResolveEffectiveThinkingLevel(neon, "", intPtr(3), "", ""); err == nil {
+		t.Fatal("expected 422 error for thinking_level=3")
+	} else if te, ok := err.(*TurnError); !ok || te.Status != 422 {
+		t.Fatalf("expected TurnError 422, got %+v", err)
+	}
+	// gemini-auto 始终忽略所有思考档位配置与请求参数
+	if lvl, err := ResolveEffectiveThinkingLevel(autoSpec, "high", intPtr(2), "high", "low"); err != nil || lvl != 0 {
+		t.Fatalf("gemini-auto must ignore thinking levels, got (%d, %v)", lvl, err)
+	}
+}

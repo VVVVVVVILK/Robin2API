@@ -109,8 +109,11 @@ func (p *AccountPool) SetCapacityCallback(fn func()) {
 	p.mu.Unlock()
 }
 
-// ModelRoutingAllowed 按账号订阅等级与验证记录判断该账号是否允许承接目标模型。
-// 免费档账号默认跳过 gemini-neon，免费档与 Plus 账号默认跳过 gemini-carbon（若经实测通过则放行）。
+// ModelRoutingAllowed 按账号已确认套餐等级与验证记录判断该账号是否允许承接目标模型：
+// - Free / Plus / Unknown：仅开放 gemini-auto、gemini-flash-lite、gemini-hydrogen
+// - Pro：额外开放 gemini-neon（排除 gemini-carbon）
+// - Ultra（含 ultra_pro）：全量开放（含 gemini-carbon）
+// 若账号对目标模型已手动/实测标记 verified 则放行，标记 rejected 则禁止。
 func ModelRoutingAllowed(acc *store.AccountRecord, model string) bool {
 	if acc == nil || !acc.Enabled {
 		return false
@@ -118,22 +121,23 @@ func ModelRoutingAllowed(acc *store.AccountRecord, model string) bool {
 	if acc.AccessToken == "" && acc.RefreshToken == "" {
 		return false
 	}
-	if ms, ok := acc.ModelStates[model]; ok && ms.State == "rejected" {
-		return false
-	}
-	if model == "gemini-neon" && acc.Subscription.IsConfirmedFree() {
-		if ms, ok := acc.ModelStates[model]; ok && ms.State == "verified" {
+	if ms, ok := acc.ModelStates[model]; ok {
+		if ms.State == "rejected" {
+			return false
+		}
+		if ms.State == "verified" {
 			return true
 		}
-		return false
 	}
-	if model == "gemini-carbon" && acc.Subscription.IsConfirmedDeepExcluded() {
-		if ms, ok := acc.ModelStates[model]; ok && ms.State == "verified" {
-			return true
-		}
-		return false
+	tier := acc.Subscription.ConfirmedTier()
+	switch model {
+	case "gemini-carbon":
+		return tier == "ultra"
+	case "gemini-neon":
+		return tier == "pro" || tier == "ultra"
+	default:
+		return true
 	}
-	return true
 }
 
 // HasEligibleAccount 检查当前是否至少有一个启用账号可路由到指定模型。

@@ -34,7 +34,7 @@ func setupMockGateway(t *testing.T, handler http.HandlerFunc) (*httptest.Server,
 		AccessToken:  "valid-token",
 		RefreshToken: "valid-refresh",
 		ExpiresAt:    time.Now().Add(time.Hour).UnixMilli(),
-		Subscription: oauth.SubscriptionInfo{Tier: "pro"},
+		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "pro"},
 	}); err != nil {
 		t.Fatalf("UpsertAccount: %v", err)
 	}
@@ -405,7 +405,7 @@ func TestGatewayIdleTerminationWithoutCompletedOrEOFStreamingAndNonStreaming(t *
 		AccessToken:  "valid-token",
 		RefreshToken: "valid-refresh",
 		ExpiresAt:    time.Now().Add(time.Hour).UnixMilli(),
-		Subscription: oauth.SubscriptionInfo{Tier: "ultra"},
+		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "ultra"},
 	}); err != nil {
 		t.Fatalf("UpsertAccount: %v", err)
 	}
