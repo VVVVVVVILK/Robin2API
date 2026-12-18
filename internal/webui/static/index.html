@@ -491,6 +491,7 @@
             <p>遇到上游临时限流时自动等待重试的次数（0～2 次）；额度真正耗尽时不会盲目重试。</p>
             <div class="set-pair">
               <label>自动重试次数（0～2） <input id="setBackoff" type="number" min="0" max="2"></label>
+              <label>正文静默收尾（毫秒） <input id="setPostTextIdleGrace" type="number" min="3000" max="120000" step="1000"></label>
               <label>单次最大图片数 <input id="setMaxImages" type="number" min="0" max="256"></label>
               <label>运行日志级别
                 <select id="setLogLevel">

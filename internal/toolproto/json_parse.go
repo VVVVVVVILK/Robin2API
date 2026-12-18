@@ -70,19 +70,30 @@ func ParseBoundedJSON(input string, errStatus int) (any, error) {
 	return val, nil
 }
 
-// ParseBoundedJSONLenient 先按严格 RFC 8259 解析 JSON；若因字符串内未转义换行/制表符或对象/数组尾随逗号失败，
-// 自动修复后再用 ParseBoundedJSON 严格校验边界与结构。
+// ParseBoundedJSONLenient 先按严格 RFC 8259 解析 JSON；若因字符串内未转义控制字符或对象/数组尾随逗号失败，
+// 自动就地修复后再用 ParseBoundedJSON 严格校验边界与结构。
 func ParseBoundedJSONLenient(input string, errStatus int) (any, error) {
+	val, _, err := ParseAndRepairBoundedJSON(input, errStatus)
+	return val, err
+}
+
+// ParseAndRepairBoundedJSON 按严格 RFC 8259 解析 JSON；若本身合法则原样返回 input（零改写），
+// 若仅因字符串内未转义控制字符或尾随逗号失败，则做最小化就地词法修复并返回保留原始键序与文本结构的合法 JSON。
+func ParseAndRepairBoundedJSON(input string, errStatus int) (any, string, error) {
 	val, err := ParseBoundedJSON(input, errStatus)
 	if err == nil {
-		return val, nil
+		return val, input, nil
 	}
 	repaired, changed1 := escapeRawControlsInJSONStrings(input)
 	repaired2, changed2 := stripTrailingCommasInJSON(repaired)
 	if !changed1 && !changed2 {
-		return nil, err
+		return nil, "", err
 	}
-	return ParseBoundedJSON(repaired2, errStatus)
+	val2, err2 := ParseBoundedJSON(repaired2, errStatus)
+	if err2 != nil {
+		return nil, "", err2
+	}
+	return val2, repaired2, nil
 }
 
 func stripTrailingCommasInJSON(s string) (string, bool) {
@@ -177,7 +188,12 @@ func escapeRawControlsInJSONStrings(s string) (string, bool) {
 			sb.WriteString(`\t`)
 			changed = true
 		default:
-			sb.WriteByte(ch)
+			if ch < 0x20 {
+				fmt.Fprintf(&sb, `\u%04x`, ch)
+				changed = true
+			} else {
+				sb.WriteByte(ch)
+			}
 		}
 	}
 	if !changed {

@@ -504,7 +504,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		_ = emitSSE(map[string]any{
 			"error": map[string]any{
 				"message": err.Error(),
-				"type":    "api_error",
+				"type":    openAIErrorType(err),
+				"code":    turnErrorCode(err),
 			},
 		})
 		_ = sk.WriteChunk([]byte("data: [DONE]\n\n"))
@@ -832,19 +833,37 @@ func writeProtoError(w http.ResponseWriter, err error) {
 	writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "ROBIN_REQUEST_INVALID", err.Error())
 }
 
+func openAIErrorType(err error) string {
+	var te *engine.TurnError
+	if errors.As(err, &te) {
+		if te.Status == 429 {
+			return "rate_limit_error"
+		}
+		if te.Status == 401 || te.Status == 403 {
+			return "authentication_error"
+		}
+		if te.Status >= 400 && te.Status < 500 {
+			return "invalid_request_error"
+		}
+	}
+	return "api_error"
+}
+
+func turnErrorCode(err error) string {
+	var te *engine.TurnError
+	if errors.As(err, &te) && te.Code != "" {
+		return te.Code
+	}
+	return "ROBIN_RPC_ERROR"
+}
+
 func writeTurnError(w http.ResponseWriter, err error) {
 	var te *engine.TurnError
 	if errors.As(err, &te) {
 		if te.RetryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(te.RetryAfter))
 		}
-		et := "api_error"
-		if te.Status == 429 {
-			et = "rate_limit_error"
-		} else if te.Status >= 400 && te.Status < 500 {
-			et = "invalid_request_error"
-		}
-		writeOpenAIError(w, te.Status, et, te.Code, te.Error())
+		writeOpenAIError(w, te.Status, openAIErrorType(te), te.Code, te.Error())
 		return
 	}
 	writeOpenAIError(w, http.StatusBadGateway, "api_error", "ROBIN_RPC_ERROR", err.Error())

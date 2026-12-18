@@ -502,6 +502,7 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		MaxRequestImages        *int    `json:"max_request_images"`
 		QueueWaitMs             *int    `json:"queue_wait_ms"`
 		QueueMaxPending         *int    `json:"queue_max_pending"`
+		PostTextIdleGraceMs     *int    `json:"post_text_idle_grace_ms"`
 		DowngradeBackoffRetries *int    `json:"downgrade_backoff_retries"`
 		PrefixCacheEnabled      *bool              `json:"prefix_cache_enabled"`
 		NativeYoutubeEnabled    *bool              `json:"native_youtube_enabled"`
@@ -528,6 +529,9 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if patch.QueueMaxPending != nil {
 			cfg.QueueMaxPending = *patch.QueueMaxPending
+		}
+		if patch.PostTextIdleGraceMs != nil {
+			cfg.PostTextIdleGraceMs = *patch.PostTextIdleGraceMs
 		}
 		if patch.DowngradeBackoffRetries != nil {
 			cfg.DowngradeBackoffRetries = *patch.DowngradeBackoffRetries

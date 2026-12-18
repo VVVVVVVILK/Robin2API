@@ -35,7 +35,9 @@ func newNonstreamKeepalive(w http.ResponseWriter) (*nonstreamKeepaliveWriter, fu
 		flusher: flusher,
 	}
 	if keepaliveStartDelay > 0 {
+		kw.mu.Lock()
 		kw.timer = time.AfterFunc(keepaliveStartDelay, kw.beat)
+		kw.mu.Unlock()
 	}
 	return kw, kw.Stop
 }
@@ -130,7 +132,9 @@ func newStreamKeepalive(w http.ResponseWriter, heartbeat string) *streamKeepaliv
 		heartbeat: heartbeat,
 	}
 	if keepaliveStartDelay > 0 && heartbeat != "" {
+		sk.mu.Lock()
 		sk.timer = time.AfterFunc(keepaliveStartDelay, sk.beat)
+		sk.mu.Unlock()
 	}
 	return sk
 }

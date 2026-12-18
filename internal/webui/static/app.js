@@ -1180,6 +1180,7 @@
     $('setQueueWait').value = s.queue_wait_ms ?? 0;
     $('setQueuePending').value = s.queue_max_pending ?? 16;
     $('setBackoff').value = s.downgrade_backoff_retries ?? 0;
+    $('setPostTextIdleGrace').value = s.post_text_idle_grace_ms ?? 12000;
     $('setMaxImages').value = s.max_request_images ?? 24;
     $('setLogLevel').value = s.log_level || 'info';
     $('setProxy').value = s.outbound_proxy || '';
@@ -1475,6 +1476,7 @@
           queue_wait_ms: Number($('setQueueWait').value),
           queue_max_pending: Number($('setQueuePending').value),
           downgrade_backoff_retries: Number($('setBackoff').value),
+          post_text_idle_grace_ms: Number($('setPostTextIdleGrace').value),
           max_request_images: Number($('setMaxImages').value),
           log_level: $('setLogLevel').value,
           outbound_proxy: $('setProxy').value,

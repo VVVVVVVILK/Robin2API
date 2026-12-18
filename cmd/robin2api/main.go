@@ -150,6 +150,11 @@ func runServe(args []string) error {
 				s.QueueMaxPending = n
 			}
 		}
+		if v := strings.TrimSpace(os.Getenv("ROBIN_POST_TEXT_IDLE_GRACE_MS")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				s.PostTextIdleGraceMs = n
+			}
+		}
 		if v := strings.TrimSpace(os.Getenv("ROBIN_DOWNGRADE_BACKOFF_RETRIES")); v != "" {
 			if n, err := strconv.Atoi(v); err == nil {
 				s.DowngradeBackoffRetries = n

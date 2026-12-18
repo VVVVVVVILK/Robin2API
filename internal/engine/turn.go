@@ -28,12 +28,14 @@ import (
 
 // 流式收尾三档默认空闲宽限时长（可通过 Engine 实例字段覆写以便测试）。
 const (
-	// postCompleteGrace: 上游已返回 completed 且已有正文时，若长连接未发 EOF，快速收尾。
-	postCompleteGrace = 2 * time.Second
+	// postCompleteGrace: 上游已返回 completed 或 CompletenessState=2 且已有正文时，若长连接未发 EOF，快速收尾。
+	postCompleteGrace = 800 * time.Millisecond
+	// postCompleteCursorWaitGrace: 开启前缀缓存但尚未收到 1014 会话游标时的稍长收尾宽限。
+	postCompleteCursorWaitGrace = 2 * time.Second
 	// postToolIdleGrace: 已解析出完整 tool_call 且不在未闭合工具围栏内时，避免继续空等。
 	postToolIdleGrace = 6 * time.Second
-	// postTextIdleGrace: 上游已输出正文但既不发 completed 也不发 EOF 时，静默超过该时长主动收尾。
-	postTextIdleGrace = 40 * time.Second
+	// postTextIdleGrace: 上游已输出自然收尾正文但既不发 completed 也不发 EOF 时的默认静默宽限（半句/未闭合块自动放大）。
+	postTextIdleGrace = 12 * time.Second
 )
 
 // ModelSpec 定义对外在 /v1/models 与 MCP 中暴露的模型元数据。
@@ -225,13 +227,6 @@ type TurnError struct {
 	PreconditionFail bool
 }
 
-func (e *TurnError) Error() string {
-	if e.Message != "" {
-		return e.Code + ": " + e.Message
-	}
-	return e.Code
-}
-
 // TurnRequest 表示引擎执行的内部标准回合请求。
 type TurnRequest struct {
 	OwnerID        string
@@ -282,9 +277,9 @@ type Engine struct {
 	HTTPClient  *http.Client
 	RobinOrigin       string
 	TokenURL          string        // 测试用令牌接口覆盖地址
-	PostCompleteGrace time.Duration // 可选覆盖 postCompleteGrace（<=0 时使用默认 2s）
+	PostCompleteGrace time.Duration // 可选覆盖 postCompleteGrace（<=0 时使用默认 800ms / 缺游标 2s）
 	PostToolIdleGrace time.Duration // 可选覆盖 postToolIdleGrace（<=0 时使用默认 6s）
-	PostTextIdleGrace time.Duration // 可选覆盖 postTextIdleGrace（<=0 时使用默认 40s）
+	PostTextIdleGrace time.Duration // 可选覆盖 postTextIdleGrace（<=0 时读取 Settings 或默认 12s，半句/未闭合块自动放大）
 
 	refreshMu    sync.Mutex
 	refreshLocks map[string]*sync.Mutex
@@ -822,8 +817,12 @@ func (e *Engine) runSingleAttempt(
 		toolIdleGrace = e.PostToolIdleGrace
 	}
 	textIdleGrace := postTextIdleGrace
+	capTextIdleForProd := true
 	if e.PostTextIdleGrace > 0 {
 		textIdleGrace = e.PostTextIdleGrace
+		capTextIdleForProd = false
+	} else if cfgMs := e.Store.Settings().PostTextIdleGraceMs; cfgMs > 0 {
+		textIdleGrace = time.Duration(cfgMs) * time.Millisecond
 	}
 
 	var idleTimer *time.Timer
@@ -841,10 +840,14 @@ func (e *Engine) runSingleAttempt(
 		var d time.Duration
 		if modelCompleted && strings.TrimSpace(rawTextSeen) != "" && !inOpenToolFence {
 			d = completeGrace
+			if e.PostCompleteGrace <= 0 && e.Store.Settings().PrefixCacheEnabled && plan.Eligible && lastContHandle == nil {
+				d = postCompleteCursorWaitGrace
+			}
 		} else if hasClosedTool && !inOpenToolFence {
 			d = toolIdleGrace
 		} else if strings.TrimSpace(rawTextSeen) != "" && !inOpenToolFence {
-			d = textIdleGrace
+			tier := classifyTextIdleTier(rawTextSeen, req.ResponseFormat, mustEmitToolCall, hasClosedTool)
+			d = textIdleDurationForTier(textIdleGrace, tier, capTextIdleForProd)
 		}
 		if d > 0 {
 			idleTimer = time.NewTimer(d)
@@ -858,6 +861,7 @@ func (e *Engine) runSingleAttempt(
 	}()
 
 	earlyStop := false
+	idleCut := false
 readLoop:
 	for {
 		var chunk readChunk
@@ -870,6 +874,7 @@ readLoop:
 		case <-idleCh:
 			// 上游已返回 completed、已生成完整 tool_call 或正文静默超时但长连接未发 EOF，主动干净收尾避免卡死。
 			earlyStop = true
+			idleCut = true
 			cancel()
 			break readLoop
 		case <-turnCtx.Done():
@@ -880,6 +885,14 @@ readLoop:
 		}
 
 		if len(chunk.data) > 0 {
+			prevText := rawTextSeen
+			prevToolCount := len(toolCalls)
+			prevCompleted := modelCompleted
+			prevHadCont := lastContHandle != nil
+			prevThoughtBytes := maxThoughtBytes
+			prevPendingClose := splitter.HasPendingClosingFence()
+			prevInOpenToolFence := splitter.InToolFence() && !prevPendingClose
+
 			frames, err := decoder.Feed(chunk.data)
 			if err != nil {
 				return nil, &TurnError{Code: "ROBIN_FRAME_CORRUPT", Status: 502, ResponseStarted: responseStarted}
@@ -919,7 +932,7 @@ readLoop:
 					v := *gf.Fallback
 					lastFallback = &v
 				}
-				if gf.Completed {
+				if gf.Completed || (gf.Shape.CompletenessState != nil && *gf.Shape.CompletenessState == 2) {
 					modelCompleted = true
 				}
 				lastShape = gf.Shape
@@ -1020,7 +1033,18 @@ readLoop:
 					}
 				}
 			}
-			resetIdleTimer()
+			curPendingClose := splitter.HasPendingClosingFence()
+			curInOpenToolFence := splitter.InToolFence() && !curPendingClose
+			madeProgress := (rawTextSeen != prevText) ||
+				(len(toolCalls) != prevToolCount) ||
+				(modelCompleted != prevCompleted) ||
+				(maxThoughtBytes > prevThoughtBytes) ||
+				(curPendingClose != prevPendingClose) ||
+				(curInOpenToolFence != prevInOpenToolFence) ||
+				(modelCompleted && !prevHadCont && lastContHandle != nil)
+			if madeProgress || idleTimer == nil {
+				resetIdleTimer()
+			}
 		}
 		if chunk.err == io.EOF {
 			break readLoop
@@ -1097,14 +1121,14 @@ readLoop:
 	if req.ResponseFormat != nil && len(toolCalls) == 0 {
 		validated, err := toolproto.ValidateStructuredOutput(finalText, req.ResponseFormat)
 		if err != nil {
-			return nil, &TurnError{Code: "ROBIN_STRUCTURED_SCHEMA_BAD", Status: 502, Message: err.Error(), ResponseStarted: responseStarted}
+			return nil, buildStructuredFailureError(finalText, lastShape.RefusalPresent, err, responseStarted)
 		}
 		finalText = validated
 	}
 
 	// 校验强制工具调用策略是否满足。
 	if err := req.Policy.ValidateCompletion(len(toolCalls)); err != nil {
-		return nil, &TurnError{Code: "ROBIN_TOOL_CALL_MISSING", Status: 502, Message: err.Error(), ResponseStarted: responseStarted}
+		return nil, buildToolMissingError(finalText, lastShape.RefusalPresent, err, responseStarted)
 	}
 
 	// 识别经确认的空回复（满足条件时允许自动重试一次）。
@@ -1117,13 +1141,7 @@ readLoop:
 		}
 		canRetryEmpty := modelCompleted && lastShape.ShareableTextBytes == 0 && !lastShape.StructuredPresent && !lastShape.RefusalPresent &&
 			(lastFallback == nil || *lastFallback == 0) && lastDowngrade == nil
-		return nil, &TurnError{
-			Code:            "ROBIN_EMPTY_REPLY",
-			Status:          502,
-			VerifiedEmpty:   canRetryEmpty,
-			EmptyReason:     reason,
-			ResponseStarted: responseStarted,
-		}
+		return nil, buildEmptyReplyError(reason, lastShape.RefusalPresent, lastDowngrade, canRetryEmpty, responseStarted)
 	}
 
 	// 推送剩余未发送的文本增量给流式回调。
@@ -1175,9 +1193,10 @@ readLoop:
 		}(token, lastConvID)
 	}
 
-	// 仅在流干净结束且未发生幻觉抑制时提交前缀缓存游标。
+	// 仅在流干净结束（或已收到上游完成标记）且未发生幻觉抑制时提交前缀缓存游标，
+	// 避免静默截断的未完成会话游标污染后续续聊上下文。
 	savedBytes := int64(0)
-	if plan.Eligible && lastContHandle != nil && !splitter.Suppressed() {
+	if plan.Eligible && lastContHandle != nil && !splitter.Suppressed() && (!idleCut || modelCompleted) {
 		asstMsg := cache.ChatMessage{Role: "assistant", Content: finalText, ToolCalls: toolCalls}
 		nextHash := plan.ComputeNextPrefixHash(asstMsg)
 		if lease != nil {
