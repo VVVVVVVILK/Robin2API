@@ -112,7 +112,7 @@ func TestMaskAccountLabel(t *testing.T) {
 	if got := MaskAccountLabel("主号Pro", "a@b.com", "acc_1"); got != "主号Pro" {
 		t.Fatalf("custom label should stay intact, got %q", got)
 	}
-	if got := MaskAccountLabel("", "vuongv8fe66@gmail.com", "acc_1"); got != "vu***@gmail.com" {
+	if got := MaskAccountLabel("", "alice@example.com", "acc_1"); got != "al***@example.com" {
 		t.Fatalf("email should be masked, got %q", got)
 	}
 	if got := MaskAccountLabel("", "", "acc_99"); got != "acc_99" {

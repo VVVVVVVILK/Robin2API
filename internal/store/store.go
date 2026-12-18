@@ -88,6 +88,7 @@ type Settings struct {
 	MaxRequestImages        int               `json:"max_request_images"`
 	QueueWaitMs             int               `json:"queue_wait_ms"`
 	QueueMaxPending         int               `json:"queue_max_pending"`
+	PostTextIdleGraceMs     int               `json:"post_text_idle_grace_ms"`
 	DowngradeBackoffRetries int               `json:"downgrade_backoff_retries"`
 	PrefixCacheEnabled      bool              `json:"prefix_cache_enabled"`
 	NativeYoutubeEnabled    bool              `json:"native_youtube_enabled"`
@@ -140,6 +141,7 @@ func DefaultSettings() Settings {
 		MaxRequestImages:        24,
 		QueueWaitMs:             0,
 		QueueMaxPending:         16,
+		PostTextIdleGraceMs:     30000,
 		DowngradeBackoffRetries: 0,
 		PrefixCacheEnabled:      false,
 		NativeYoutubeEnabled:    false,
@@ -323,6 +325,9 @@ func normalizeSettings(cfg *Settings) {
 	}
 	if cfg.QueueMaxPending < 1 || cfg.QueueMaxPending > 32 {
 		cfg.QueueMaxPending = def.QueueMaxPending
+	}
+	if cfg.PostTextIdleGraceMs < 3000 || cfg.PostTextIdleGraceMs > 120000 {
+		cfg.PostTextIdleGraceMs = def.PostTextIdleGraceMs
 	}
 	if cfg.DowngradeBackoffRetries < 0 || cfg.DowngradeBackoffRetries > 2 {
 		cfg.DowngradeBackoffRetries = 0

@@ -70,7 +70,12 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	sysPrompt, fullPrompt, err := assembleTurnPrompt(parsed.Messages, policy, nil)
+	rf, err := toolproto.NormalizeResponseFormat(parsed.ResponseFormat)
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	sysPrompt, fullPrompt, err := assembleTurnPrompt(parsed.Messages, policy, rf)
 	if err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
@@ -79,17 +84,18 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	s.logInfo("Anthropic", "POST /v1/messages model=%s stream=%v tools=%d key=%s", spec.ID, parsed.Stream, len(parsed.Tools), keyRec.Name)
 
 	turnReq := engine.TurnRequest{
-		OwnerID:       keyRec.ID,
-		Partition:     "anthropic",
-		SessionHint:   firstSessionHint(r, parsed.SessionUser),
-		Model:         spec.ID,
-		ThinkingLevel: thinkLvl,
-		Messages:      parsed.Messages,
-		SystemPrompt:  sysPrompt,
-		FullPrompt:    fullPrompt,
-		Images:        parsed.Images,
-		Policy:        policy,
-		RawBodyBytes:  int64(len(rawBody)),
+		OwnerID:        keyRec.ID,
+		Partition:      "anthropic",
+		SessionHint:    firstSessionHint(r, parsed.SessionUser),
+		Model:          spec.ID,
+		ThinkingLevel:  thinkLvl,
+		Messages:       parsed.Messages,
+		SystemPrompt:   sysPrompt,
+		FullPrompt:     fullPrompt,
+		Images:         parsed.Images,
+		Policy:         policy,
+		ResponseFormat: rf,
+		RawBodyBytes:   int64(len(rawBody)),
 	}
 
 	msgID := "msg_" + randHex(12)
@@ -162,8 +168,11 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		errPayload, _ := json.Marshal(map[string]any{
-			"type":  "error",
-			"error": map[string]any{"type": "api_error", "message": err.Error()},
+			"type": "error",
+			"error": map[string]any{
+				"type":    anthropicErrorType(err),
+				"message": err.Error(),
+			},
 		})
 		_ = sk.WriteChunk([]byte("event: error\ndata: " + string(errPayload) + "\n\n"))
 		return
@@ -187,22 +196,28 @@ func writeAnthropicError(w http.ResponseWriter, status int, errType, message str
 	})
 }
 
+func anthropicErrorType(err error) string {
+	var te *engine.TurnError
+	if errors.As(err, &te) {
+		switch {
+		case te.Status == 429:
+			return "rate_limit_error"
+		case te.Status == 401 || te.Status == 403:
+			return "authentication_error"
+		case te.Status >= 400 && te.Status < 500:
+			return "invalid_request_error"
+		}
+	}
+	return "api_error"
+}
+
 func writeAnthropicTurnError(w http.ResponseWriter, err error) {
 	var te *engine.TurnError
 	if errors.As(err, &te) {
 		if te.RetryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(te.RetryAfter))
 		}
-		et := "api_error"
-		switch {
-		case te.Status == 429:
-			et = "rate_limit_error"
-		case te.Status == 401 || te.Status == 403:
-			et = "authentication_error"
-		case te.Status >= 400 && te.Status < 500:
-			et = "invalid_request_error"
-		}
-		writeAnthropicError(w, te.Status, et, te.Error())
+		writeAnthropicError(w, te.Status, anthropicErrorType(te), te.Error())
 		return
 	}
 	writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())

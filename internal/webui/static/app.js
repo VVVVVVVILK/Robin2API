@@ -191,7 +191,7 @@
   async function checkAuth() {
     try {
       const status = await api('/api/console/auth/status');
-      const verTag = 'v' + (status.version || '1.2.2');
+      const verTag = 'v' + (status.version || '1.2.3');
       $('navVersion').textContent = verTag;
       if ($('setCurrentVersion')) $('setCurrentVersion').textContent = verTag;
       if (status.authenticated) {
@@ -1180,6 +1180,7 @@
     $('setQueueWait').value = s.queue_wait_ms ?? 0;
     $('setQueuePending').value = s.queue_max_pending ?? 16;
     $('setBackoff').value = s.downgrade_backoff_retries ?? 0;
+    $('setPostTextIdleGrace').value = s.post_text_idle_grace_ms ?? 30000;
     $('setMaxImages').value = s.max_request_images ?? 24;
     $('setLogLevel').value = s.log_level || 'info';
     $('setProxy').value = s.outbound_proxy || '';
@@ -1378,7 +1379,7 @@
     if (mobBanner) {
       mobBanner.hidden = !hasUpd;
       if (hasUpd && $('mobileUpdateText')) {
-        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.2'}）`;
+        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.3'}）`;
       }
     }
     if (openBtn) {
@@ -1410,8 +1411,8 @@
     const data = st || latestUpdateStatus;
     if (!data) return;
     $('updateModalTitle').textContent = data.has_update ? `发现新版本 ${data.latest_version}` : '当前已是最新版本';
-    $('updateCurVer').textContent = data.current_version || 'v1.2.2';
-    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.2';
+    $('updateCurVer').textContent = data.current_version || 'v1.2.3';
+    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.3';
     const pubText = data.published_at ? `发布时间：${formatLocalTime(data.published_at)}` : '';
     const titleText = data.release_name ? `${data.release_name}` : '';
     $('updateReleaseMeta').textContent = [titleText, pubText].filter(Boolean).join(' · ') || (data.repo || '');
@@ -1475,6 +1476,7 @@
           queue_wait_ms: Number($('setQueueWait').value),
           queue_max_pending: Number($('setQueuePending').value),
           downgrade_backoff_retries: Number($('setBackoff').value),
+          post_text_idle_grace_ms: Number($('setPostTextIdleGrace').value),
           max_request_images: Number($('setMaxImages').value),
           log_level: $('setLogLevel').value,
           outbound_proxy: $('setProxy').value,

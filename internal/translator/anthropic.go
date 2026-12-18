@@ -24,6 +24,7 @@ type AnthropicRequest struct {
 	Images                []*media.ImageInput
 	Tools                 []toolproto.ToolDeclaration
 	ToolChoice            any
+	ResponseFormat        map[string]any
 	SessionUser           string
 }
 
@@ -156,6 +157,18 @@ func ParseAnthropicRequest(raw []byte, maxImages int) (*AnthropicRequest, error)
 		}
 	}
 
+	var respFormat map[string]any
+	if oc, ok := body["output_config"].(map[string]any); ok {
+		if fmtMap, ok := oc["format"].(map[string]any); ok {
+			respFormat = normalizeAnthropicOutputFormat(fmtMap)
+		}
+	}
+	if respFormat == nil {
+		if fmtMap, ok := body["output_format"].(map[string]any); ok {
+			respFormat = normalizeAnthropicOutputFormat(fmtMap)
+		}
+	}
+
 	sessionUser := ""
 	if meta, ok := body["metadata"].(map[string]any); ok {
 		sessionUser, _ = meta["user_id"].(string)
@@ -172,8 +185,27 @@ func ParseAnthropicRequest(raw []byte, maxImages int) (*AnthropicRequest, error)
 		Images:                imgs,
 		Tools:                 tools,
 		ToolChoice:            toolChoice,
+		ResponseFormat:        respFormat,
 		SessionUser:           strings.TrimSpace(sessionUser),
 	}, nil
+}
+
+func normalizeAnthropicOutputFormat(raw map[string]any) map[string]any {
+	if raw == nil {
+		return nil
+	}
+	out := make(map[string]any, len(raw)+1)
+	for k, v := range raw {
+		out[k] = v
+	}
+	if tStr, _ := out["type"].(string); tStr == "json_schema" {
+		if _, hasNested := out["json_schema"]; !hasNested {
+			if name, _ := out["name"].(string); strings.TrimSpace(name) == "" {
+				out["name"] = "anthropic_output"
+			}
+		}
+	}
+	return out
 }
 
 // resolveAnthropicModel 保留本网关模型名（含 @<effort> 后缀），并将 Claude 系列默认模型名映射至对应档位。

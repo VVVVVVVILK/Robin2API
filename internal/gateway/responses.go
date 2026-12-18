@@ -230,8 +230,12 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = emitNamed("response.failed", map[string]any{
-			"type":  "response.failed",
-			"error": map[string]any{"message": err.Error()},
+			"type": "response.failed",
+			"error": map[string]any{
+				"code":    turnErrorCode(err),
+				"type":    openAIErrorType(err),
+				"message": err.Error(),
+			},
 		})
 		return
 	}
