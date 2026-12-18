@@ -682,7 +682,9 @@ func (e *Engine) runSingleAttempt(
 		smartSelect = true
 	}
 
-	tempChat := !req.NativeYoutube
+	// Google 上游将 TemporaryChat (f31=1) 强锁为 mode 6 (Flash-Lite + thinking=1)，
+	// 默认以普通对话发起请求（省略字段 31），回合结束后对非续聊会话异步调用 DeleteConversation 清理。
+	tempChat := false
 	wireBody, err := wire.BuildTurnWire(wire.TurnOptions{
 		UserText:            promptText,
 		SystemText:          sysText,
@@ -1166,17 +1168,9 @@ readLoop:
 		})
 	}
 
-	// 回合结束后清理非临时媒体分析会话。
-	if req.NativeYoutube && lastConvID != "" {
-		go func(tok, cid string) {
-			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cleanCancel()
-			_ = e.RPC.DeleteConversation(cleanCtx, tok, cid)
-		}(token, lastConvID)
-	}
-
 	// 仅在流干净结束且未发生幻觉抑制时提交前缀缓存游标。
 	savedBytes := int64(0)
+	keptForPrefixCache := false
 	if plan.Eligible && lastContHandle != nil && !splitter.Suppressed() {
 		asstMsg := cache.ChatMessage{Role: "assistant", Content: finalText, ToolCalls: toolCalls}
 		nextHash := plan.ComputeNextPrefixHash(asstMsg)
@@ -1184,14 +1178,35 @@ readLoop:
 			if diff := int64(plan.FullPromptChars - plan.DeltaPromptChars); diff > 0 {
 				savedBytes = diff
 			}
-			_ = lease.Commit(nextHash, lastContHandle.ConversationID, lastContHandle.RawBytes, savedBytes)
+			if lease.Commit(nextHash, lastContHandle.ConversationID, lastContHandle.RawBytes, savedBytes) {
+				keptForPrefixCache = true
+			}
 		} else if plan.CanSeed && e.Store.Settings().PrefixCacheEnabled {
 			if e.PrefixCache.SaveTurnCursor(req.OwnerID, req.Partition, acc.ID, nextHash, lastContHandle.ConversationID, lastContHandle.RawBytes, seedGuard) {
+				keptForPrefixCache = true
 				if prefixState == "miss" {
 					prefixState = "seed"
 				}
 			}
 		}
+	}
+
+	// 非续聊的一次性普通会话在回合结束后异步调用 DeleteConversation 清理，避免塞满 Gemini App 历史列表。
+	if !keptForPrefixCache && lastConvID != "" && e.RPC != nil {
+		rpcClient := e.RPC
+		if rpcClient.Origin == "" && e.RobinOrigin != "" && e.RobinOrigin != wire.RobinOrigin {
+			cp := *rpcClient
+			cp.Origin = e.RobinOrigin
+			if e.HTTPClient != nil {
+				cp.HTTPClient = e.HTTPClient
+			}
+			rpcClient = &cp
+		}
+		go func(cli *oauth.RobinRPCClient, tok, cid string) {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanCancel()
+			_ = cli.DeleteConversation(cleanCtx, tok, cid)
+		}(rpcClient, token, lastConvID)
 	}
 
 	finishReason := "stop"

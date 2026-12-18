@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -167,6 +168,12 @@ func newTestEngine(t *testing.T, srv *httptest.Server) *Engine {
 
 func TestEnginePostTextIdleGraceFinishesWithoutCompletedOrEOF(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.RPCDeleteConversation {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		w.Header().Set("Content-Type", "application/grpc")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -502,5 +509,94 @@ func TestSplitModelEffortSuffixAndFourTierPriority(t *testing.T) {
 	// gemini-auto 始终忽略所有思考档位配置与请求参数
 	if lvl, err := ResolveEffectiveThinkingLevel(autoSpec, "high", intPtr(2), "high", "low"); err != nil || lvl != 0 {
 		t.Fatalf("gemini-auto must ignore thinking levels, got (%d, %v)", lvl, err)
+	}
+}
+
+func TestEngineOmitsTemporaryChatField31AndDeletesOneShotConversation(t *testing.T) {
+	var sawField31 atomic.Bool
+	var deleteCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Grpc-Status", "0")
+		switch r.URL.Path {
+		case wire.RPCDeleteConversation:
+			deleteCount.Add(1)
+			f, _ := wire.FrameGRPC(nil)
+			_, _ = w.Write(f)
+		case wire.RPCProcessQuery:
+			body, _ := io.ReadAll(r.Body)
+			dec := wire.NewStreamFrameDecoder(wire.MaxMessageBytes)
+			frames, err := dec.Feed(body)
+			if err == nil && len(frames) > 0 {
+				if outer, err := wire.Parse(frames[0]); err == nil {
+					if f1000, _ := wire.FindOne(outer, 1000, wire.WireBytes); f1000 != nil {
+						if initF, err := wire.Parse(f1000.Payload); err == nil {
+							if f1001, _ := wire.FindOne(initF, 1001, wire.WireBytes); f1001 != nil {
+								if wrap, err := wire.Parse(f1001.Payload); err == nil {
+									if tplF, _ := wire.FindOne(wrap, 1, wire.WireBytes); tplF != nil {
+										if tpl, err := wire.Parse(tplF.Payload); err == nil {
+											if f31, _ := wire.FindOne(tpl, 31, wire.WireVarint); f31 != nil {
+												sawField31.Store(true)
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			_, _ = w.Write(buildMockRobinResponse("conv-cleanup-1", "普通对话响应正常", "Gemini Neon", 3, true))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	eng := newTestEngine(t, srv)
+
+	// 1. 默认未开启 prefix_cache：不发 field 31，且回合结束后异步清理会话记录
+	res, err := eng.ExecuteTurn(context.Background(), TurnRequest{
+		OwnerID:       "key_clean",
+		Partition:     "chat",
+		Model:         "gemini-neon",
+		ThinkingLevel: 2,
+		Messages:      []cache.ChatMessage{{Role: "user", Content: "你好"}},
+		FullPrompt:    "[Conversation]\n[User]\n你好",
+	})
+	if err != nil || res.Text != "普通对话响应正常" {
+		t.Fatalf("ExecuteTurn failed: res=%+v err=%v", res, err)
+	}
+	if sawField31.Load() {
+		t.Fatal("outbound ProcessQuery request must NOT encode field 31 (TemporaryChat)")
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && deleteCount.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if deleteCount.Load() != 1 {
+		t.Fatalf("expected 1 async DeleteConversation call for one-shot turn, got %d", deleteCount.Load())
+	}
+
+	// 2. 开启 prefix_cache 且成功入池续聊：不删除会话，保留多轮续聊游标
+	_, _ = eng.Store.UpdateSettings(func(s *store.Settings) error {
+		s.PrefixCacheEnabled = true
+		return nil
+	})
+	res2, err := eng.ExecuteTurn(context.Background(), TurnRequest{
+		OwnerID:       "key_clean",
+		Partition:     "chat",
+		Model:         "gemini-neon",
+		ThinkingLevel: 2,
+		Messages:      []cache.ChatMessage{{Role: "user", Content: "开启续聊缓存"}},
+		FullPrompt:    "[Conversation]\n[User]\n开启续聊缓存",
+	})
+	if err != nil || res2.PrefixCacheState != "seed" {
+		t.Fatalf("expected prefix cache seed, got res=%+v err=%v", res2, err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if deleteCount.Load() != 1 {
+		t.Fatalf("prefix-cached conversation must NOT be deleted, deleteCount=%d", deleteCount.Load())
 	}
 }

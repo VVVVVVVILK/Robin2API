@@ -90,7 +90,7 @@ func TestBuildTurnWireAndDecodeResponse(t *testing.T) {
 		SystemText:    "sys",
 		ModeCategory:  &mode,
 		ThinkingLevel: &think,
-		TemporaryChat: true,
+		TemporaryChat: false,
 		Images: []ImageBlobRef{
 			{BlobID: "blob_abc123", MimeType: "image/png"},
 		},
@@ -102,6 +102,21 @@ func TestBuildTurnWireAndDecodeResponse(t *testing.T) {
 	frames, err := dec.Feed(turnBytes)
 	if err != nil || len(frames) != 3 {
 		t.Fatalf("expected 3 gRPC frames, got %d (err=%v)", len(frames), err)
+	}
+
+	// 验证普通请求不编码 field 31 (TemporaryChat)，避免上游强锁 mode 6。
+	outerFields, err := Parse(frames[0])
+	if err != nil {
+		t.Fatalf("Parse frame0: %v", err)
+	}
+	f1000, _ := FindOne(outerFields, 1000, WireBytes)
+	initFields, _ := Parse(f1000.Payload)
+	f1001, _ := FindOne(initFields, 1001, WireBytes)
+	wrap1001, _ := Parse(f1001.Payload)
+	tplField, _ := FindOne(wrap1001, 1, WireBytes)
+	tplFields, _ := Parse(tplField.Payload)
+	if f31, _ := FindOne(tplFields, 31, WireVarint); f31 != nil {
+		t.Fatalf("normal turn wire must omit field 31 (TemporaryChat), got %+v", f31)
 	}
 
 	// 构造模拟响应帧（1003 生成内容 + 1014 会话游标）

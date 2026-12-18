@@ -1745,6 +1745,33 @@ dialog::backdrop { background: var(--dialog-backdrop); backdrop-filter: blur(4px
   height: 3px;
   background: var(--accent);
 }
+/* 暖纸浅色（paper-light）下底部导航栏高对比度激活态：深紫墨色文字/图标 + 顶部深色指示条与微底色 */
+[data-theme="paper-light"] .mobile-bottom-nav {
+  box-shadow: 0 -4px 12px rgba(39, 35, 58, 0.14);
+}
+[data-theme="paper-light"] .mb-tab {
+  color: #544b73;
+}
+[data-theme="paper-light"] .mb-tab.active {
+  color: #1f1638;
+  background: rgba(39, 35, 58, 0.12);
+  border-radius: 6px;
+}
+[data-theme="paper-light"] .mb-tab.active::before {
+  background: #27233a;
+}
+/* 奶油复古（warm-retro）底部导航栏同样保持高对比度 */
+[data-theme="warm-retro"] .mb-tab {
+  color: #3f2d24;
+}
+[data-theme="warm-retro"] .mb-tab.active {
+  color: #2a201b;
+  background: rgba(250, 244, 232, 0.42);
+  border-radius: 6px;
+}
+[data-theme="warm-retro"] .mb-tab.active::before {
+  background: #2a201b;
+}
 .mobile-app-card { display: none; margin-top: 16px; }
 .mobile-app-card h3 { font-family: "Noto Sans SC", sans-serif; font-size: 15px; margin: 0 0 12px; }
 .mobile-app-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }

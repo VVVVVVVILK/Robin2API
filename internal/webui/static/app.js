@@ -191,7 +191,7 @@
   async function checkAuth() {
     try {
       const status = await api('/api/console/auth/status');
-      const verTag = 'v' + (status.version || '1.2.1');
+      const verTag = 'v' + (status.version || '1.2.2');
       $('navVersion').textContent = verTag;
       if ($('setCurrentVersion')) $('setCurrentVersion').textContent = verTag;
       if (status.authenticated) {
@@ -1378,7 +1378,7 @@
     if (mobBanner) {
       mobBanner.hidden = !hasUpd;
       if (hasUpd && $('mobileUpdateText')) {
-        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.1'}）`;
+        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.2'}）`;
       }
     }
     if (openBtn) {
@@ -1410,8 +1410,8 @@
     const data = st || latestUpdateStatus;
     if (!data) return;
     $('updateModalTitle').textContent = data.has_update ? `发现新版本 ${data.latest_version}` : '当前已是最新版本';
-    $('updateCurVer').textContent = data.current_version || 'v1.2.1';
-    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.1';
+    $('updateCurVer').textContent = data.current_version || 'v1.2.2';
+    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.2';
     const pubText = data.published_at ? `发布时间：${formatLocalTime(data.published_at)}` : '';
     const titleText = data.release_name ? `${data.release_name}` : '';
     $('updateReleaseMeta').textContent = [titleText, pubText].filter(Boolean).join(' · ') || (data.repo || '');
