@@ -81,6 +81,12 @@ func TestGatewayStructuredOutputSingleShotWithThinkAndRawNewlines(t *testing.T) 
 	mockReply := "<think>先构思场景细节。</think>\n```json\n{\n  \"seg_1\": \"<p>第一段第一行\n第一段第二行</p>\",\n  \"seg_2\": \"第二段\",\n  \"tw_postscript\": \"附言\",\n}\n```"
 
 	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != wire.RPCProcessQuery {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		upstreamCalls.Add(1)
 		w.Header().Set("Content-Type", "application/grpc")
 		w.Header().Set("Grpc-Status", "0")

@@ -269,6 +269,12 @@ func TestStreamingRequiredToolCallAutoRecoveryAndMidStreamRevision(t *testing.T)
 	// 1. 流式 + tool_choice=required：首轮输出纯文本时不应过早下发并锁死重试，必须自动纠偏重试成功
 	var attempts atomic.Int32
 	apiSrv, apiKey := setupMockGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != wire.RPCProcessQuery {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		n := attempts.Add(1)
 		w.Header().Set("Content-Type", "application/grpc")
 		w.Header().Set("Grpc-Status", "0")

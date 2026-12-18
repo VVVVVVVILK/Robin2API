@@ -126,6 +126,12 @@ func TestTextIdleDurationForTier(t *testing.T) {
 
 func TestEngineCompletenessState2TriggersFastCompleteGrace(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.RPCDeleteConversation {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		w.Header().Set("Content-Type", "application/grpc")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -173,6 +179,12 @@ func TestEngineCompletenessState2TriggersFastCompleteGrace(t *testing.T) {
 
 func TestEngineDuplicateFramesDoNotResetIdleGrace(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.RPCDeleteConversation {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		w.Header().Set("Content-Type", "application/grpc")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -231,6 +243,12 @@ func TestEngineUnclosedThinkTagExtendsIdleGrace(t *testing.T) {
 	part2 := part1 + "\n</think>\n推演完毕，这是最终回答。"
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.RPCDeleteConversation {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		w.Header().Set("Content-Type", "application/grpc")
 		w.Header().Set("Grpc-Status", "0")
 		w.WriteHeader(http.StatusOK)
@@ -279,6 +297,12 @@ func TestEngineUnclosedThinkTagExtendsIdleGrace(t *testing.T) {
 
 func TestEngineIdleCutWithoutCompletedDoesNotSeedPrefixCache(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.RPCDeleteConversation {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		w.Header().Set("Content-Type", "application/grpc")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -320,6 +344,12 @@ func TestEngineIdleCutWithoutCompletedDoesNotSeedPrefixCache(t *testing.T) {
 
 func TestEngineCompletenessState2SeedsPrefixCache(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.RPCDeleteConversation {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		w.Header().Set("Content-Type", "application/grpc")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -362,6 +392,12 @@ func TestEngineUnclosedCodeFenceExtendsIdleGrace(t *testing.T) {
 	part2 := part1 + "\n\tfmt.Println(\"ok\")\n}\n```"
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.RPCDeleteConversation {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		w.Header().Set("Content-Type", "application/grpc")
 		w.Header().Set("Grpc-Status", "0")
 		w.WriteHeader(http.StatusOK)

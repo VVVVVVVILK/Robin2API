@@ -45,6 +45,12 @@ func TestUnifiedRefusalAndErrorReportingAcrossOpenAIResponsesAndAnthropic(t *tes
 	var mode atomic.Int32 // 0 = English refusal text, 1 = protobuf refusal marker empty reply
 
 	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != wire.RPCProcessQuery {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		upstreamCalls.Add(1)
 		w.Header().Set("Content-Type", "application/grpc")
 		w.Header().Set("Grpc-Status", "0")
