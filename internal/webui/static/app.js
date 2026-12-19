@@ -1440,6 +1440,8 @@
         metaEl.textContent = '已禁用在线更新检查';
       } else if (hasUpd) {
         metaEl.textContent = `发现新版本 ${st.latest_version}`;
+      } else if (st.last_error) {
+        metaEl.textContent = `检查失败：${st.last_error}`;
       } else if (st.checked_at) {
         metaEl.textContent = `已是最新版本（上次检查：${formatLocalTime(st.checked_at)}）`;
       } else {
@@ -1503,6 +1505,8 @@
           showToast('检查过于频繁，请 30 秒后再试');
         } else if (!st.enabled) {
           showToast('更新检查已通过环境变量关闭');
+        } else if (st.last_error || !st.checked_at) {
+          showToast(`检查更新失败：${st.last_error || '无法连接 GitHub'}`);
         } else {
           showToast(`当前 ${st.current_version} 已是最新版本`);
         }

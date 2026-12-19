@@ -23,6 +23,9 @@ func TestCompareSemVer(t *testing.T) {
 		{"v1.2.0", "v1.2.1", -1},
 		{"v1.1.9", "v1.2.0", -1},
 		{"v1.2.1-beta.1", "v1.2.0", 1},
+		{"robin2api-v1.2.4", "v1.2.3", 1},
+		{"robin2api-v1.2.4", "v1.2.4", 0},
+		{"release-2.0.1", "v1.9.9", 1},
 	}
 	for _, tc := range cases {
 		if got := CompareSemVer(tc.a, tc.b); got != tc.want {
@@ -134,20 +137,31 @@ func TestCheckerNoUpdateAndSkipPrerelease(t *testing.T) {
 }
 
 func TestCheckerTimeoutAndErrorGracefulDegrade(t *testing.T) {
-	// 1. HTTP 403 限流优雅降级
+	// 1. 双通道均失败（主通道 HTTP 403 限流 + 备用通道 503）：暴露真实 LastError、HasUpdate=false 且 CheckedAt 为零值
 	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
+		if r.URL.Path == "/repos/VVVVVVVILK/Robin2API/releases/latest" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer errSrv.Close()
 
-	c := NewChecker("1.2.0", DefaultRepo, errSrv.Client(), nil)
+	c := NewChecker("1.2.4", DefaultRepo, errSrv.Client(), nil)
 	c.apiBase = errSrv.URL
-	st := c.Check(context.Background(), false)
-	if st.HasUpdate || st.CurrentVersion != "v1.2.0" || !st.Enabled {
-		t.Fatalf("expected graceful fallback on 403, got %+v", st)
+	c.webBase = errSrv.URL
+	st := c.Check(context.Background(), true)
+	if st.HasUpdate || st.CurrentVersion != "v1.2.4" || !st.Enabled {
+		t.Fatalf("expected failed status without HasUpdate, got %+v", st)
+	}
+	if st.LastError == "" {
+		t.Fatalf("expected non-empty LastError when both channels fail, got %+v", st)
+	}
+	if !st.CheckedAt.IsZero() {
+		t.Fatalf("expected CheckedAt.IsZero()==true when no prior success cache exists, got %v", st.CheckedAt)
 	}
 
-	// 2. 超时优雅降级且不阻塞调用方
+	// 2. 超时优雅降级且暴露超时错误，不阻塞调用方
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-time.After(2 * time.Second):
@@ -156,8 +170,9 @@ func TestCheckerTimeoutAndErrorGracefulDegrade(t *testing.T) {
 	}))
 	defer slowSrv.Close()
 
-	c2 := NewChecker("1.2.0", DefaultRepo, slowSrv.Client(), nil)
+	c2 := NewChecker("1.2.4", DefaultRepo, slowSrv.Client(), nil)
 	c2.apiBase = slowSrv.URL
+	c2.webBase = slowSrv.URL
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -165,8 +180,69 @@ func TestCheckerTimeoutAndErrorGracefulDegrade(t *testing.T) {
 	if time.Since(start) > time.Second {
 		t.Fatalf("timeout check blocked too long: %v", time.Since(start))
 	}
-	if st2.HasUpdate || st2.CurrentVersion != "v1.2.0" {
-		t.Fatalf("expected graceful degrade on timeout, got %+v", st2)
+	if st2.HasUpdate || st2.CurrentVersion != "v1.2.4" || st2.LastError == "" || !st2.CheckedAt.IsZero() {
+		t.Fatalf("expected graceful degrade with LastError and zero CheckedAt on timeout, got %+v", st2)
+	}
+}
+
+func TestCheckerHTTP403FallsBackToRedirect302AndPrimaryFollowsRedirect(t *testing.T) {
+	// 1. 主通道返回 HTTP 403 限流 -> 自动降级到 releases/latest 302 跳转并正确解析新版
+	var apiHits, webHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/VVVVVVVILK/Robin2API/releases/latest":
+			apiHits.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		case "/VVVVVVVILK/Robin2API/releases/latest":
+			webHits.Add(1)
+			w.Header().Set("Location", "https://github.com/VVVVVVVILK/Robin2API/releases/tag/v1.3.0")
+			w.WriteHeader(http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewChecker("1.2.4", DefaultRepo, srv.Client(), nil)
+	c.apiBase = srv.URL
+	c.webBase = srv.URL
+
+	st := c.Check(context.Background(), true)
+	if apiHits.Load() != 1 || webHits.Load() != 1 {
+		t.Fatalf("expected 1 api hit and 1 redirect fallback hit, got api=%d web=%d", apiHits.Load(), webHits.Load())
+	}
+	if !st.HasUpdate || st.LatestVersion != "v1.3.0" || st.Source != "github_redirect" || st.LastError != "" {
+		t.Fatalf("expected redirect fallback success v1.3.0, got %+v", st)
+	}
+	if st.ReleaseURL != "https://github.com/VVVVVVVILK/Robin2API/releases/tag/v1.3.0" || st.CheckedAt.IsZero() {
+		t.Fatalf("unexpected redirect release metadata: %+v", st)
+	}
+
+	// 2. 主通道遇到 301 重定向（如仓库改名）必须正常跟随，不被兜底通道的禁用重定向污染
+	redirAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/VVVVVVVILK/Robin2API/releases/latest":
+			w.Header().Set("Location", "/repos/VVVVVVVILK/Robin2API-New/releases/latest")
+			w.WriteHeader(http.StatusMovedPermanently)
+		case "/repos/VVVVVVVILK/Robin2API-New/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "robin2api-v1.3.2",
+				"name":     "Robin2API v1.3.2",
+				"body":     "renamed repo release",
+				"html_url": "https://github.com/VVVVVVVILK/Robin2API/releases/tag/robin2api-v1.3.2",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer redirAPI.Close()
+
+	c2 := NewChecker("1.2.4", DefaultRepo, redirAPI.Client(), nil)
+	c2.apiBase = redirAPI.URL
+	c2.webBase = redirAPI.URL
+	st2 := c2.Check(context.Background(), true)
+	if !st2.HasUpdate || st2.LatestVersion != "v1.3.2" || st2.Source != "github_api" || st2.LastError != "" {
+		t.Fatalf("expected primary API to follow 301 redirect and parse prefixed tag, got %+v", st2)
 	}
 }
 
