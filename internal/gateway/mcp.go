@@ -78,8 +78,9 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) mcpToolDefinitions() []map[string]any {
-	modelIDs := make([]string, 0, len(engine.ModelCatalog))
-	for _, m := range engine.ModelCatalog {
+	catalog := s.Engine.ActiveCatalog()
+	modelIDs := make([]string, 0, len(catalog))
+	for _, m := range catalog {
 		modelIDs = append(modelIDs, m.ID)
 	}
 	return []map[string]any{

@@ -621,7 +621,7 @@ func TestModelEffortsStrictTierVisibilityAndWireFields(t *testing.T) {
 		})
 		got := listModels()
 		if len(got) != 3 || got["gemini-neon"].UpstreamEffort != "" || got["gemini-carbon"].UpstreamEffort != "" {
-			t.Fatalf("tier=%s expected only 3 models (auto/flash-lite/hydrogen), got %+v", tierCase.tier, got)
+			t.Fatalf("tier=%s expected only 3 models (auto/flash-lite/helium), got %+v", tierCase.tier, got)
 		}
 		if _, ok := got["gemini-auto"]; !ok {
 			t.Fatalf("tier=%s missing gemini-auto", tierCase.tier)
@@ -629,8 +629,8 @@ func TestModelEffortsStrictTierVisibilityAndWireFields(t *testing.T) {
 		if _, ok := got["gemini-flash-lite"]; !ok {
 			t.Fatalf("tier=%s missing gemini-flash-lite", tierCase.tier)
 		}
-		if _, ok := got["gemini-hydrogen"]; !ok {
-			t.Fatalf("tier=%s missing gemini-hydrogen", tierCase.tier)
+		if _, ok := got["gemini-helium"]; !ok {
+			t.Fatalf("tier=%s missing gemini-helium", tierCase.tier)
 		}
 
 		hitsBefore := upstreamHits
@@ -685,8 +685,8 @@ func TestModelEffortsStrictTierVisibilityAndWireFields(t *testing.T) {
 	if ultraModels["gemini-neon"].DefaultEffort != "low" || ultraModels["gemini-neon"].UpstreamEffort != "high" {
 		t.Fatalf("unexpected gemini-neon efforts: %+v", ultraModels["gemini-neon"])
 	}
-	if ultraModels["gemini-hydrogen"].DefaultEffort != "none" || ultraModels["gemini-carbon"].DefaultEffort != "high" {
-		t.Fatalf("unexpected model efforts: hydrogen=%+v carbon=%+v", ultraModels["gemini-hydrogen"], ultraModels["gemini-carbon"])
+	if ultraModels["gemini-helium"].DefaultEffort != "none" || ultraModels["gemini-carbon"].DefaultEffort != "high" {
+		t.Fatalf("unexpected model efforts: helium=%+v carbon=%+v", ultraModels["gemini-helium"], ultraModels["gemini-carbon"])
 	}
 	if ultraModels["fast-carbon"].DefaultEffort != "low" {
 		t.Fatalf("expected alias fast-carbon default effort=low, got %+v", ultraModels["fast-carbon"])

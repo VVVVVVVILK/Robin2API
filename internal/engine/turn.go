@@ -41,48 +41,71 @@ const (
 
 // ModelSpec 定义对外在 /v1/models 与 MCP 中暴露的模型元数据。
 type ModelSpec struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	ModeCategory  int    `json:"mode_category"` // -1 表示自动路由模式
-	ContextWindow int    `json:"context_window"`
-	MaxTokens     int    `json:"max_tokens"`
-	Reasoning     bool   `json:"reasoning"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	ModeCategory  int      `json:"mode_category"` // -1 表示自动路由模式
+	MinTier       string   `json:"min_tier,omitempty"`
+	ContextWindow int      `json:"context_window"`
+	MaxTokens     int      `json:"max_tokens"`
+	Reasoning     bool     `json:"reasoning"`
+	Aliases       []string `json:"aliases,omitempty"`
 }
 
-func makeModelSpec(id, label string, mode, ctxWin, maxOut int, thinking bool) ModelSpec {
+func makeModelSpec(id, label string, mode int, minTier string, ctxWin, maxOut int, thinking bool, aliases ...string) ModelSpec {
 	return ModelSpec{
 		ID:            id,
 		Name:          label,
 		ModeCategory:  mode,
+		MinTier:       minTier,
 		ContextWindow: ctxWin,
 		MaxTokens:     maxOut,
 		Reasoning:     thinking,
+		Aliases:       aliases,
 	}
 }
 
-// ModelCatalog 定义 Robin2API 对外暴露的模型目录。
+// ModelCatalog 定义 Robin2API 内置默认模型目录（作为远程 models.json 与本地缓存不可用时的兜底）。
 var ModelCatalog = []ModelSpec{
-	makeModelSpec("gemini-auto", "Gemini Auto", -1, 128000, 8192, false),
-	makeModelSpec("gemini-neon", "Gemini Neon", 3, 512000, 16384, true),
-	makeModelSpec("gemini-hydrogen", "Gemini Hydrogen", 1, 512000, 16384, true),
-	makeModelSpec("gemini-flash-lite", "Gemini Flash Lite", 6, 128000, 8192, true),
-	makeModelSpec("gemini-carbon", "Gemini Carbon", 8, 512000, 16384, true),
+	makeModelSpec("gemini-auto", "Gemini Auto", -1, "free", 128000, 8192, false),
+	makeModelSpec("gemini-flash-lite", "Gemini Flash Lite", 6, "free", 128000, 8192, true),
+	makeModelSpec("gemini-helium", "Gemini Helium", 1, "free", 512000, 16384, true, "gemini-hydrogen"),
+	makeModelSpec("gemini-neon", "Gemini Neon", 3, "pro", 512000, 16384, true),
+	makeModelSpec("gemini-carbon", "Gemini Carbon", 8, "ultra", 512000, 16384, true),
 }
 
 var modelSpecMap = func() map[string]ModelSpec {
-	m := make(map[string]ModelSpec, len(ModelCatalog))
+	m := make(map[string]ModelSpec, len(ModelCatalog)*2)
 	for _, s := range ModelCatalog {
 		m[s.ID] = s
+		for _, a := range s.Aliases {
+			m[a] = s
+		}
 	}
 	return m
 }()
 
-// CanonicalModel 去除可选 `models/` 前缀并查找受支持的模型定义。
+// CanonicalModel 去除可选 `models/` 前缀并在内置默认目录中查找受支持的模型定义（含兼容别名）。
 func CanonicalModel(raw string) (ModelSpec, bool) {
 	s := strings.TrimSpace(raw)
 	s = strings.TrimPrefix(s, "models/")
 	spec, ok := modelSpecMap[s]
 	return spec, ok
+}
+
+// ConfiguredEffortForModel 查询控制台为该模型（或其历史兼容别名）配置的思考档位。
+func ConfiguredEffortForModel(spec ModelSpec, efforts map[string]string) string {
+	if len(efforts) == 0 {
+		return ""
+	}
+	if v := strings.TrimSpace(efforts[spec.ID]); v != "" {
+		return v
+	}
+	for _, a := range spec.Aliases {
+		if v := strings.TrimSpace(efforts[a]); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // DefaultUpstreamEffort 表示上游支持思考模型的默认思考强度标签。
@@ -264,12 +287,14 @@ type TurnResult struct {
 	ThoughtBytes           int
 	ThoughtsPresent        bool
 	EffectiveThinkingLevel int
+	Attribution            string
 }
 
 // Engine 负责编排账号凭据、HTTP/2 代理传输、前缀缓存、准入排队、图片上传与重试调度。
 type Engine struct {
 	Store       *store.Store
 	Dialer      *proxy.Dialer
+	Catalog     *ModelCatalogSyncer
 	Pool        *scheduler.AccountPool
 	Queue       *scheduler.AdmissionQueue
 	PrefixCache *cache.PrefixCache
@@ -289,7 +314,13 @@ type Engine struct {
 // New 构造并初始化核心调度引擎。
 func New(st *store.Store, dialer *proxy.Dialer) *Engine {
 	httpClient := dialer.NewHTTPClient(0, nil) // 超时由单次请求上下文控制
+	dataDir := ""
+	if st != nil {
+		dataDir = st.DataDir()
+	}
+	cat := NewModelCatalogSyncer(dataDir, dialer, "")
 	pool := scheduler.NewAccountPool(st)
+	pool.SetMinTierFunc(cat.MinTierFor)
 	q := scheduler.NewAdmissionQueue(pool, func() (int, int, int) {
 		cfg := st.Settings()
 		return cfg.MaxConcurrent, cfg.QueueWaitMs, cfg.QueueMaxPending
@@ -297,6 +328,7 @@ func New(st *store.Store, dialer *proxy.Dialer) *Engine {
 	return &Engine{
 		Store:        st,
 		Dialer:       dialer,
+		Catalog:      cat,
 		Pool:         pool,
 		Queue:        q,
 		PrefixCache:  cache.NewPrefixCache(),
@@ -306,6 +338,22 @@ func New(st *store.Store, dialer *proxy.Dialer) *Engine {
 		RobinOrigin:  wire.RobinOrigin,
 		refreshLocks: make(map[string]*sync.Mutex),
 	}
+}
+
+// ActiveCatalog 返回当前活动模型目录（支持远程热更新）。
+func (e *Engine) ActiveCatalog() []ModelSpec {
+	if e != nil && e.Catalog != nil {
+		return e.Catalog.List()
+	}
+	return cloneModelSpecs(ModelCatalog)
+}
+
+// CanonicalModel 在当前活动模型目录中查找模型定义（支持 models/ 前缀与目录内置 aliases）。
+func (e *Engine) CanonicalModel(raw string) (ModelSpec, bool) {
+	if e != nil && e.Catalog != nil {
+		return e.Catalog.Lookup(raw)
+	}
+	return CanonicalModel(raw)
 }
 
 // Shutdown 关闭等待队列并断开活跃出站连接。
@@ -401,18 +449,28 @@ func (e *Engine) CheckModelEligibility(model string) *TurnError {
 			Message: "当前账号池暂无可用账号，请先在控制台添加并启用 Google 账号",
 		}
 	}
-	switch model {
-	case "gemini-carbon":
+	minTier := "free"
+	if e != nil && e.Catalog != nil {
+		minTier = e.Catalog.MinTierFor(model)
+	}
+	switch minTier {
+	case "ultra":
 		return &TurnError{
 			Code:    "ROBIN_MODEL_TIER_REQUIRED",
 			Status:  403,
-			Message: "当前账号池无 Ultra 资格账号，无法调用 gemini-carbon",
+			Message: fmt.Sprintf("当前账号池无 Ultra 资格账号，无法调用 %s", model),
 		}
-	case "gemini-neon":
+	case "pro":
 		return &TurnError{
 			Code:    "ROBIN_MODEL_TIER_REQUIRED",
 			Status:  403,
-			Message: "当前账号池无 Pro / Ultra 资格账号，无法调用 gemini-neon",
+			Message: fmt.Sprintf("当前账号池无 Pro / Ultra 资格账号，无法调用 %s", model),
+		}
+	case "plus":
+		return &TurnError{
+			Code:    "ROBIN_MODEL_TIER_REQUIRED",
+			Status:  403,
+			Message: fmt.Sprintf("当前账号池无 Plus / Pro / Ultra 资格账号，无法调用 %s", model),
 		}
 	default:
 		return &TurnError{
@@ -425,7 +483,7 @@ func (e *Engine) CheckModelEligibility(model string) *TurnError {
 
 // ExecuteTurn 执行完整一轮对话请求，包含准入排队、会话粘滞、前缀缓存、瞬时降级退避、空响应重试与多账号故障切换。
 func (e *Engine) ExecuteTurn(ctx context.Context, req TurnRequest) (*TurnResult, error) {
-	spec, ok := CanonicalModel(req.Model)
+	spec, ok := e.CanonicalModel(req.Model)
 	if !ok {
 		return nil, &TurnError{Code: "ROBIN_MODEL_UNSUPPORTED", Status: 400, Message: "unsupported model: " + req.Model}
 	}
@@ -1258,6 +1316,7 @@ readLoop:
 		ThoughtBytes:           maxThoughtBytes,
 		ThoughtsPresent:        sawThoughts,
 		EffectiveThinkingLevel: req.ThinkingLevel,
+		Attribution:            observedAttr,
 	}, nil
 }
 

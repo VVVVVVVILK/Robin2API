@@ -26,7 +26,7 @@
       <div class="nav-right">
         <button class="nav-update-pill" id="navUpdateBadge" type="button" hidden>发现新版</button>
         <button class="theme-switch" id="btnThemeSwitch" type="button" title="当前主题：暖纸浅色（点击切换）" aria-label="切换界面主题">☀</button>
-        <span class="nav-pill" id="navVersion">v1.2.3</span>
+        <span class="nav-pill" id="navVersion">v1.2.4</span>
         <button class="nav-logout" id="btnLogout" type="button" hidden>退出</button>
       </div>
     </nav>
@@ -346,7 +346,7 @@
                 <select id="testModelSelect">
                   <option value="gemini-neon">gemini-neon（主力均衡）</option>
                   <option value="gemini-carbon">gemini-carbon（深度推理）</option>
-                  <option value="gemini-hydrogen">gemini-hydrogen（日常轻量）</option>
+                  <option value="gemini-helium">gemini-helium（日常主力）</option>
                   <option value="gemini-flash-lite">gemini-flash-lite（极速响应）</option>
                   <option value="gemini-auto">gemini-auto（自动选择）</option>
                 </select>
@@ -375,8 +375,10 @@
           <div>
             <h2>模型列表</h2>
             <p class="section-sub">支持通过控制台下拉框、请求参数 <code>reasoning_effort</code> / <code>thinking_level</code> 或「模型名@档位」指定思考强度（上游「中 / 高」均映射为扩展思考档 2）。</p>
+            <p class="catalog-sync-meta" id="catalogSyncMeta">目录来源：内置默认</p>
           </div>
           <div class="head-actions">
+            <button class="btn-outline" id="btnSyncModels" type="button">同步模型 ⇣</button>
             <button class="btn-accent" id="btnRefreshModels" type="button">刷新模型目录 ↻</button>
           </div>
         </div>
@@ -403,7 +405,7 @@
             <select id="aliasToSelect">
               <option value="gemini-neon">→ gemini-neon</option>
               <option value="gemini-carbon">→ gemini-carbon</option>
-              <option value="gemini-hydrogen">→ gemini-hydrogen</option>
+              <option value="gemini-helium">→ gemini-helium</option>
               <option value="gemini-flash-lite">→ gemini-flash-lite</option>
               <option value="gemini-auto">→ gemini-auto</option>
             </select>
@@ -471,6 +473,9 @@
               <input id="setPrefixCache" type="checkbox">
               <span>开启多轮对话省流缓存</span>
             </label>
+            <div class="set-warning-box" role="alert">
+              警告：玩酒馆（SillyTavern）切勿开启！开启后聊天记录不会自动删除，且极易引发串上下文、截断或报错；仅限跑代码多轮任务按需尝试（默认关闭）。硬要开启的后果自负，出任何问题请勿反馈或询问作者。
+            </div>
             <div class="stat-note" id="cacheStatsNote">命中 0 次 · 缓存会话 0 条 · 节省 0 KB</div>
           </article>
 
@@ -480,7 +485,7 @@
             <p>超过最大并发时自动排队等待；等待超时填 0 表示队列满时直接提示繁忙。</p>
             <div class="set-pair">
               <label>最大并发数 <input id="setMaxConc" type="number" min="1" max="128"></label>
-              <label>等待超时（毫秒） <input id="setQueueWait" type="number" min="0" max="90000" step="100"></label>
+              <label>等待超时（秒） <input id="setQueueWait" type="number" min="0" max="90" step="1"></label>
               <label>最大排队人数 <input id="setQueuePending" type="number" min="1" max="32"></label>
             </div>
           </article>
@@ -491,7 +496,7 @@
             <p>遇到上游临时限流时自动等待重试的次数（0～2 次）；额度真正耗尽时不会盲目重试。</p>
             <div class="set-pair">
               <label>自动重试次数（0～2） <input id="setBackoff" type="number" min="0" max="2"></label>
-              <label>正文静默收尾（毫秒） <input id="setPostTextIdleGrace" type="number" min="3000" max="120000" step="1000"></label>
+              <label>正文静默收尾（秒） <input id="setPostTextIdleGrace" type="number" min="3" max="120" step="1"></label>
               <label>单次最大图片数 <input id="setMaxImages" type="number" min="0" max="256"></label>
               <label>运行日志级别
                 <select id="setLogLevel">
@@ -521,7 +526,7 @@
           <div class="update-settings-head">
             <div>
               <h3>软件版本与更新检查</h3>
-              <p class="key-meta">当前版本：<strong id="setCurrentVersion">v1.2.3</strong> · <span id="updateCheckMeta">尚未检查更新</span></p>
+              <p class="key-meta">当前版本：<strong id="setCurrentVersion">v1.2.4</strong> · <span id="updateCheckMeta">尚未检查更新</span></p>
             </div>
             <div class="update-settings-actions">
               <button class="btn-outline" id="btnCheckUpdate" type="button">检查更新 ↻</button>
@@ -667,9 +672,9 @@
       <div class="ticket-icon">✦</div>
       <h2 id="updateModalTitle">发现新版本</h2>
       <div class="update-ver-row">
-        <span class="pill" id="updateCurVer">v1.2.3</span>
+        <span class="pill" id="updateCurVer">v1.2.4</span>
         <span class="update-arrow">→</span>
-        <span class="pill tier-pro" id="updateLatestVer">v1.2.3</span>
+        <span class="pill tier-pro" id="updateLatestVer">v1.2.4</span>
       </div>
       <p class="update-meta" id="updateReleaseMeta"></p>
       <pre class="update-notes" id="updateReleaseNotes">暂无更新说明。</pre>

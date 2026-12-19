@@ -72,6 +72,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/admin/update/check", s.requireAdmin(s.handleAdminUpdateCheck))
 	mux.HandleFunc("/api/admin/usage", s.requireAdmin(s.handleAdminUsage))
 	mux.HandleFunc("/api/admin/usage/clear", s.requireAdmin(s.handleAdminUsageClear))
+	mux.HandleFunc("/api/admin/models/sync", s.requireAdmin(s.handleAdminModelsSync))
 }
 
 func (s *Server) getSession(r *http.Request) (*adminSession, bool) {
@@ -283,6 +284,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"prefix_cache":     s.Engine.PrefixCache.Snapshot(cfg.PrefixCacheEnabled),
 		"runtime":          s.Engine.Pool.RuntimeSnapshot(),
 		"models":           models,
+		"catalog_status":   s.catalogStatus(),
 		"active_model_cnt": activeModels,
 		"quota_history":    quotaEvents,
 		"abnormal_count":   abnormalCount,
@@ -311,9 +313,47 @@ func (s *Server) handleAdminModelsRefresh(w http.ResponseWriter, r *http.Request
 	models := s.computeActiveModels(true)
 	s.logInfo("Models", "已刷新模型目录: 探测 %d 个账号，当前可用模型 %d 个", refreshed, len(models))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"refreshed": refreshed,
-		"models":    models,
+		"ok":             true,
+		"refreshed":      refreshed,
+		"models":         models,
+		"catalog_status": s.catalogStatus(),
+	})
+}
+
+func (s *Server) catalogStatus() engine.CatalogStatus {
+	if s.Engine != nil && s.Engine.Catalog != nil {
+		return s.Engine.Catalog.Status()
+	}
+	return engine.CatalogStatus{Source: "builtin", ModelCount: len(engine.ModelCatalog)}
+}
+
+// handleAdminModelsSync 立即从远程 GitHub models.json 拉取并热更新活动模型目录。
+func (s *Server) handleAdminModelsSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	if s.Engine == nil || s.Engine.Catalog == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"code": "ROBIN_CATALOG_UNAVAILABLE", "message": "模型目录同步器未初始化"}})
+		return
+	}
+	st, err := s.Engine.Catalog.SyncNow(r.Context())
+	models := s.computeActiveModels(true)
+	if err != nil {
+		s.logWarn("Models", "远程同步 models.json 失败（保留当前目录 source=%s）: %v", st.Source, err)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             false,
+			"error":          err.Error(),
+			"catalog_status": st,
+			"models":         models,
+		})
+		return
+	}
+	s.logInfo("Models", "远程同步 models.json 成功: 共 %d 个模型，当前可用 %d 个", st.ModelCount, len(models))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"catalog_status": st,
+		"models":         models,
 	})
 }
 
@@ -352,7 +392,7 @@ func (s *Server) handleAdminModelsRules(w http.ResponseWriter, r *http.Request) 
 				v = strings.TrimSpace(v)
 				if k != "" && v != "" && len(k) <= 64 {
 					targetBase, targetEffort := engine.SplitModelEffortSuffix(v)
-					if spec, ok := engine.CanonicalModel(targetBase); ok {
+					if spec, ok := s.Engine.CanonicalModel(targetBase); ok {
 						if !spec.Reasoning && targetEffort != "" {
 							continue
 						}
@@ -369,7 +409,7 @@ func (s *Server) handleAdminModelsRules(w http.ResponseWriter, r *http.Request) 
 		if body.ModelEfforts != nil {
 			clean := make(map[string]string, len(*body.ModelEfforts))
 			for k, v := range *body.ModelEfforts {
-				spec, ok := engine.CanonicalModel(k)
+				spec, ok := s.Engine.CanonicalModel(k)
 				if !ok || !spec.Reasoning {
 					continue
 				}
@@ -548,7 +588,7 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		if patch.ModelEfforts != nil {
 			clean := make(map[string]string, len(*patch.ModelEfforts))
 			for k, v := range *patch.ModelEfforts {
-				spec, ok := engine.CanonicalModel(k)
+				spec, ok := s.Engine.CanonicalModel(k)
 				if !ok || !spec.Reasoning {
 					continue
 				}

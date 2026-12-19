@@ -221,6 +221,9 @@ func runServe(args []string) error {
 	if srv.Updater != nil {
 		srv.Updater.StartBackgroundCheck(bgCtx, 3*time.Second)
 	}
+	if eng.Catalog != nil {
+		eng.Catalog.StartBackgroundSync(bgCtx, 4*time.Second)
+	}
 	srv.StartUpgradeReprobeIfNeeded(bgCtx)
 
 	sigCh := make(chan os.Signal, 2)

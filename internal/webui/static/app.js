@@ -191,7 +191,7 @@
   async function checkAuth() {
     try {
       const status = await api('/api/console/auth/status');
-      const verTag = 'v' + (status.version || '1.2.3');
+      const verTag = 'v' + (status.version || '1.2.4');
       $('navVersion').textContent = verTag;
       if ($('setCurrentVersion')) $('setCurrentVersion').textContent = verTag;
       if (status.authenticated) {
@@ -928,8 +928,29 @@
     $('btnToggleEnable').textContent = selected.enabled ? '停用此账号' : '启用此账号';
   }
 
+  function renderCatalogStatus(st) {
+    const el = $('catalogSyncMeta');
+    if (!el) return;
+    if (!st) {
+      el.textContent = '目录来源：内置默认';
+      return;
+    }
+    const sourceMap = {
+      remote: '远程已同步',
+      cache: '本地缓存',
+      builtin: '内置默认',
+    };
+    const parts = [`目录来源：${sourceMap[st.source] || '内置默认'}`];
+    if (st.model_count) parts.push(`共 ${st.model_count} 个模型`);
+    if (st.last_sync_at) parts.push(`同步时间 ${st.last_sync_at}`);
+    else if (st.updated_at) parts.push(`目录日期 ${st.updated_at}`);
+    if (st.last_error) parts.push(`最近失败：${st.last_error}`);
+    el.textContent = parts.join(' · ');
+  }
+
   // Strictly dynamic account-driven Models Tab (zero static models when no enabled accounts)
   function renderModels(models, settings) {
+    renderCatalogStatus(overview?.catalog_status);
     const grid = $('modelGrid');
     const hasModels = Array.isArray(models) && models.length > 0;
     $('emptyModels').hidden = hasModels;
@@ -953,7 +974,7 @@
       let effortHtml = '';
       if (!m.alias_of) {
         if (m.reasoning) {
-          const curVal = modelEfforts[m.id] || '';
+          const curVal = m.configured_reasoning_effort || modelEfforts[m.id] || '';
           const opts = effortOptions.map((o) => `<option value="${o.value}"${curVal === o.value ? ' selected' : ''}>${o.label}</option>`).join('');
           effortHtml = `
             <div class="model-effort-row">
@@ -984,6 +1005,7 @@
           <span class="pill tier-dark">${Math.round((m.context_window || 128000) / 1000)}K 上下文</span>
           <span class="pill tier-pro">可用账号：${m.eligible_accounts}</span>
           ${m.reasoning ? '<span class="pill">支持思考</span>' : '<span class="pill">智能路由</span>'}
+          ${Array.isArray(m.aliases) && m.aliases.length > 0 ? `<span class="pill">兼容：${escapeHtml(m.aliases.join(', '))}</span>` : ''}
           ${m.alias_of ? `<span class="pill tier-badge">别名 → ${escapeHtml(m.alias_of)}</span>` : ''}
           ${m.disabled ? '<span class="pill tier-badge">已禁用</span>' : ''}
         </div>
@@ -1036,16 +1058,22 @@
       };
     });
 
-    // Sync alias target selector with currently eligible canonical models
+    // Sync alias target selector & quick-test model selector with currently eligible canonical models
+    const baseModels = models.filter((m) => !m.alias_of);
     const aliasSelect = $('aliasToSelect');
-    if (aliasSelect) {
+    if (aliasSelect && baseModels.length > 0) {
       const prevVal = aliasSelect.value;
-      const baseModels = models.filter((m) => !m.alias_of);
-      if (baseModels.length > 0) {
-        aliasSelect.innerHTML = baseModels.map((m) => `<option value="${escapeHtml(m.id)}">→ ${escapeHtml(m.id)}</option>`).join('');
-        if (baseModels.some((m) => m.id === prevVal)) {
-          aliasSelect.value = prevVal;
-        }
+      aliasSelect.innerHTML = baseModels.map((m) => `<option value="${escapeHtml(m.id)}">→ ${escapeHtml(m.id)}</option>`).join('');
+      if (baseModels.some((m) => m.id === prevVal)) {
+        aliasSelect.value = prevVal;
+      }
+    }
+    const testSelect = $('testModelSelect');
+    if (testSelect && baseModels.length > 0) {
+      const prevTest = testSelect.value;
+      testSelect.innerHTML = baseModels.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.id)}（${escapeHtml(m.name || m.id)}）</option>`).join('');
+      if (baseModels.some((m) => m.id === prevTest)) {
+        testSelect.value = prevTest;
       }
     }
 
@@ -1080,6 +1108,27 @@
   }
 
   $('btnModelsGoAccounts').onclick = () => switchTab('accounts');
+  const syncModelsBtn = $('btnSyncModels');
+  if (syncModelsBtn) {
+    syncModelsBtn.onclick = async () => {
+      syncModelsBtn.disabled = true;
+      showToast('正在从远程拉取最新 models.json...');
+      try {
+        const res = await api('/api/admin/models/sync', { method: 'POST' });
+        if (res.catalog_status) renderCatalogStatus(res.catalog_status);
+        if (res.ok) {
+          showToast(`模型目录已同步（共 ${res.catalog_status?.model_count || (res.models || []).length} 个模型）`);
+        } else {
+          showToast('远程同步失败，已保留当前目录: ' + (res.error || '网络异常'));
+        }
+        await refreshOverview();
+      } catch (err) {
+        showToast('同步模型失败: ' + err.message);
+      } finally {
+        syncModelsBtn.disabled = false;
+      }
+    };
+  }
   $('btnRefreshModels').onclick = async () => {
     showToast('正在刷新活跃模型目录...');
     try {
@@ -1177,10 +1226,10 @@
   function renderSettings(s) {
     $('setPrefixCache').checked = Boolean(s.prefix_cache_enabled);
     $('setMaxConc').value = s.max_concurrent ?? 12;
-    $('setQueueWait').value = s.queue_wait_ms ?? 0;
+    $('setQueueWait').value = Math.round((s.queue_wait_ms ?? 0) / 1000);
     $('setQueuePending').value = s.queue_max_pending ?? 16;
     $('setBackoff').value = s.downgrade_backoff_retries ?? 0;
-    $('setPostTextIdleGrace').value = s.post_text_idle_grace_ms ?? 30000;
+    $('setPostTextIdleGrace').value = Math.round((s.post_text_idle_grace_ms ?? 30000) / 1000);
     $('setMaxImages').value = s.max_request_images ?? 24;
     $('setLogLevel').value = s.log_level || 'info';
     $('setProxy').value = s.outbound_proxy || '';
@@ -1379,7 +1428,7 @@
     if (mobBanner) {
       mobBanner.hidden = !hasUpd;
       if (hasUpd && $('mobileUpdateText')) {
-        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.3'}）`;
+        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.4'}）`;
       }
     }
     if (openBtn) {
@@ -1411,8 +1460,8 @@
     const data = st || latestUpdateStatus;
     if (!data) return;
     $('updateModalTitle').textContent = data.has_update ? `发现新版本 ${data.latest_version}` : '当前已是最新版本';
-    $('updateCurVer').textContent = data.current_version || 'v1.2.3';
-    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.3';
+    $('updateCurVer').textContent = data.current_version || 'v1.2.4';
+    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.4';
     const pubText = data.published_at ? `发布时间：${formatLocalTime(data.published_at)}` : '';
     const titleText = data.release_name ? `${data.release_name}` : '';
     $('updateReleaseMeta').textContent = [titleText, pubText].filter(Boolean).join(' · ') || (data.repo || '');
@@ -1473,10 +1522,10 @@
         body: JSON.stringify({
           prefix_cache_enabled: $('setPrefixCache').checked,
           max_concurrent: Number($('setMaxConc').value),
-          queue_wait_ms: Number($('setQueueWait').value),
+          queue_wait_ms: Math.round(Number($('setQueueWait').value) * 1000),
           queue_max_pending: Number($('setQueuePending').value),
           downgrade_backoff_retries: Number($('setBackoff').value),
-          post_text_idle_grace_ms: Number($('setPostTextIdleGrace').value),
+          post_text_idle_grace_ms: Math.round(Number($('setPostTextIdleGrace').value) * 1000),
           max_request_images: Number($('setMaxImages').value),
           log_level: $('setLogLevel').value,
           outbound_proxy: $('setProxy').value,

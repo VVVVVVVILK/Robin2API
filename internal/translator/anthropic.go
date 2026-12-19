@@ -222,7 +222,7 @@ func resolveAnthropicModel(raw string) string {
 	low := strings.ToLower(base)
 	if strings.HasPrefix(low, "claude-") {
 		if strings.Contains(low, "haiku") {
-			return "gemini-hydrogen" + suffix
+			return "gemini-helium" + suffix
 		}
 		if strings.Contains(low, "opus") {
 			return "gemini-carbon" + suffix

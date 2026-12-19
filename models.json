@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-18",
+  "models": [
+    {
+      "id": "gemini-auto",
+      "name": "Gemini Auto",
+      "mode_category": -1,
+      "min_tier": "free",
+      "context_window": 128000,
+      "max_tokens": 8192,
+      "reasoning": false
+    },
+    {
+      "id": "gemini-flash-lite",
+      "name": "Gemini Flash Lite",
+      "mode_category": 6,
+      "min_tier": "free",
+      "context_window": 128000,
+      "max_tokens": 8192,
+      "reasoning": true
+    },
+    {
+      "id": "gemini-helium",
+      "name": "Gemini Helium",
+      "mode_category": 1,
+      "min_tier": "free",
+      "context_window": 512000,
+      "max_tokens": 16384,
+      "reasoning": true,
+      "aliases": ["gemini-hydrogen"]
+    },
+    {
+      "id": "gemini-neon",
+      "name": "Gemini Neon",
+      "mode_category": 3,
+      "min_tier": "pro",
+      "context_window": 512000,
+      "max_tokens": 16384,
+      "reasoning": true
+    },
+    {
+      "id": "gemini-carbon",
+      "name": "Gemini Carbon",
+      "mode_category": 8,
+      "min_tier": "ultra",
+      "context_window": 512000,
+      "max_tokens": 16384,
+      "reasoning": true
+    }
+  ]
+}

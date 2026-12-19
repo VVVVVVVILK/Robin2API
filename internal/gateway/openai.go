@@ -15,7 +15,6 @@ import (
 	"github.com/vilk/robin2api/internal/cache"
 	"github.com/vilk/robin2api/internal/engine"
 	"github.com/vilk/robin2api/internal/media"
-	"github.com/vilk/robin2api/internal/scheduler"
 	"github.com/vilk/robin2api/internal/toolproto"
 )
 
@@ -23,35 +22,58 @@ const maxRawRequestBody = 32 * 1024 * 1024
 
 // ActiveModelDetail describes a model currently available given enabled accounts and rules.
 type ActiveModelDetail struct {
-	ID                             string `json:"id"`
-	Name                           string `json:"name"`
-	ModeCategory                   int    `json:"mode_category"`
-	ContextWindow                  int    `json:"context_window"`
-	MaxTokens                      int    `json:"max_tokens"`
-	Reasoning                      bool   `json:"reasoning"`
-	TierRequirement                string `json:"tier_requirement"`
-	EligibleAccounts               int    `json:"eligible_accounts"`
-	Disabled                       bool   `json:"disabled"`
-	AliasOf                        string `json:"alias_of,omitempty"`
-	DefaultReasoningEffort         string `json:"default_reasoning_effort,omitempty"`
-	UpstreamDefaultReasoningEffort string `json:"upstream_default_reasoning_effort,omitempty"`
-	ConfiguredReasoningEffort      string `json:"configured_reasoning_effort,omitempty"`
+	ID                             string   `json:"id"`
+	Name                           string   `json:"name"`
+	ModeCategory                   int      `json:"mode_category"`
+	MinTier                        string   `json:"min_tier,omitempty"`
+	ContextWindow                  int      `json:"context_window"`
+	MaxTokens                      int      `json:"max_tokens"`
+	Reasoning                      bool     `json:"reasoning"`
+	TierRequirement                string   `json:"tier_requirement"`
+	EligibleAccounts               int      `json:"eligible_accounts"`
+	Disabled                       bool     `json:"disabled"`
+	AliasOf                        string   `json:"alias_of,omitempty"`
+	Aliases                        []string `json:"aliases,omitempty"`
+	DefaultReasoningEffort         string   `json:"default_reasoning_effort,omitempty"`
+	UpstreamDefaultReasoningEffort string   `json:"upstream_default_reasoning_effort,omitempty"`
+	ConfiguredReasoningEffort      string   `json:"configured_reasoning_effort,omitempty"`
+}
+
+func tierRequirementLabel(minTier string) string {
+	switch strings.ToLower(strings.TrimSpace(minTier)) {
+	case "ultra":
+		return "仅 Ultra"
+	case "pro":
+		return "Pro / Ultra"
+	case "plus":
+		return "Plus / Pro / Ultra"
+	default:
+		return "全部订阅 (Free / Plus / Pro / Ultra)"
+	}
+}
+
+func formatAttrLog(attr string) string {
+	if s := strings.TrimSpace(attr); s != "" {
+		return fmt.Sprintf(" attr=%q", s)
+	}
+	return ""
 }
 
 func (s *Server) computeActiveModels(includeDisabled bool) []ActiveModelDetail {
 	allAccs := s.Engine.Store.ListAccounts()
 	cfg := s.Engine.Store.Settings()
+	catalog := s.Engine.ActiveCatalog()
 	disabledSet := make(map[string]bool, len(cfg.DisabledModels))
 	for _, dm := range cfg.DisabledModels {
 		disabledSet[strings.TrimSpace(dm)] = true
 	}
 
-	out := make([]ActiveModelDetail, 0, len(engine.ModelCatalog)+len(cfg.ModelAliases))
-	activeByID := make(map[string]ActiveModelDetail, len(engine.ModelCatalog))
-	for _, m := range engine.ModelCatalog {
+	out := make([]ActiveModelDetail, 0, len(catalog)+len(cfg.ModelAliases))
+	activeByID := make(map[string]ActiveModelDetail, len(catalog))
+	for _, m := range catalog {
 		elig := 0
 		for _, a := range allAccs {
-			if scheduler.ModelRoutingAllowed(a, m.ID) {
+			if s.Engine.Pool.ModelRoutingAllowed(a, m.ID) {
 				elig++
 			}
 		}
@@ -59,17 +81,11 @@ func (s *Server) computeActiveModels(includeDisabled bool) []ActiveModelDetail {
 			continue
 		}
 		isDisabled := disabledSet[m.ID]
-		reqTier := "全部订阅 (Free / Plus / Pro / Ultra)"
-		switch m.ID {
-		case "gemini-neon":
-			reqTier = "Pro / Ultra"
-		case "gemini-carbon":
-			reqTier = "仅 Ultra"
-		}
+		reqTier := tierRequirementLabel(m.MinTier)
 		var defEffort, upEffort, cfgEffort string
 		if m.Reasoning {
 			upEffort = engine.DefaultUpstreamEffort
-			cfgEffort = strings.TrimSpace(cfg.ModelEfforts[m.ID])
+			cfgEffort = engine.ConfiguredEffortForModel(m, cfg.ModelEfforts)
 			defEffort = cfgEffort
 			if defEffort == "" {
 				defEffort = upEffort
@@ -79,12 +95,14 @@ func (s *Server) computeActiveModels(includeDisabled bool) []ActiveModelDetail {
 			ID:                             m.ID,
 			Name:                           m.Name,
 			ModeCategory:                   m.ModeCategory,
+			MinTier:                        m.MinTier,
 			ContextWindow:                  m.ContextWindow,
 			MaxTokens:                      m.MaxTokens,
 			Reasoning:                      m.Reasoning,
 			TierRequirement:                reqTier,
 			EligibleAccounts:               elig,
 			Disabled:                       isDisabled,
+			Aliases:                        m.Aliases,
 			DefaultReasoningEffort:         defEffort,
 			UpstreamDefaultReasoningEffort: upEffort,
 			ConfiguredReasoningEffort:      cfgEffort,
@@ -105,6 +123,9 @@ func (s *Server) computeActiveModels(includeDisabled bool) []ActiveModelDetail {
 			continue
 		}
 		targetBase, targetEffort := engine.SplitModelEffortSuffix(target)
+		if spec, ok := s.Engine.CanonicalModel(targetBase); ok {
+			targetBase = spec.ID
+		}
 		base, ok := activeByID[targetBase]
 		if !ok {
 			continue
@@ -120,6 +141,7 @@ func (s *Server) computeActiveModels(includeDisabled bool) []ActiveModelDetail {
 			ID:                             alias,
 			Name:                           alias + " → " + base.Name,
 			ModeCategory:                   base.ModeCategory,
+			MinTier:                        base.MinTier,
 			ContextWindow:                  base.ContextWindow,
 			MaxTokens:                      base.MaxTokens,
 			Reasoning:                      base.Reasoning,
@@ -187,7 +209,7 @@ func (s *Server) resolveRequestedModel(raw string) (engine.ModelSpec, string, bo
 		eff = aliasEffort
 	}
 
-	spec, valid := engine.CanonicalModel(targetBase)
+	spec, valid := s.Engine.CanonicalModel(targetBase)
 	if !valid {
 		return engine.ModelSpec{}, "", false, false
 	}
@@ -202,7 +224,7 @@ func (s *Server) resolveRequestedModel(raw string) (engine.ModelSpec, string, bo
 }
 
 func (s *Server) resolveEffectiveThinking(spec engine.ModelSpec, suffixEffort string, explicit *int, reqEffort string) (int, error) {
-	configured := s.Engine.Store.Settings().ModelEfforts[spec.ID]
+	configured := engine.ConfiguredEffortForModel(spec, s.Engine.Store.Settings().ModelEfforts)
 	return engine.ResolveEffectiveThinkingLevel(spec, suffixEffort, explicit, reqEffort, configured)
 }
 
@@ -420,7 +442,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			msg["tool_calls"] = res.ToolCalls
 		}
 		s.recordTurnUsage("openai", res)
-		s.logInfo("OpenAI", "chat non-stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed())
+		s.logInfo("OpenAI", "chat non-stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v%s", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed(), formatAttrLog(res.Attribution))
 		writeJSON(kw, http.StatusOK, map[string]any{
 			"id":      chatID,
 			"object":  "chat.completion",
@@ -574,7 +596,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = sk.WriteChunk([]byte("data: [DONE]\n\n"))
 	s.recordTurnUsage("openai", res)
-	s.logInfo("OpenAI", "chat stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), sk.KeepaliveFlushed())
+	s.logInfo("OpenAI", "chat stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v%s", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), sk.KeepaliveFlushed(), formatAttrLog(res.Attribution))
 }
 
 func normalizeChatMessages(raw []rawChatMessage, maxImages int) ([]cache.ChatMessage, []*media.ImageInput, error) {

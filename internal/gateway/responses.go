@@ -176,7 +176,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			kw.Header().Set("X-Robin-Queue-Wait-Ms", strconv.FormatInt(res.QueueWaitMs, 10))
 		}
 		s.recordTurnUsage("responses", res)
-		s.logInfo("Responses", "non-stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed())
+		s.logInfo("Responses", "non-stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v%s", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed(), formatAttrLog(res.Attribution))
 		writeJSON(kw, http.StatusOK, buildResponsesPayload(respID, msgID, created, res))
 		return
 	}
@@ -255,6 +255,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		"type":     "response.completed",
 		"response": buildResponsesPayload(respID, msgID, created, res),
 	})
+	s.logInfo("Responses", "stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v%s", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), sk.KeepaliveFlushed(), formatAttrLog(res.Attribution))
 	s.recordTurnUsage("responses", res)
 }
 

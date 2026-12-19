@@ -89,6 +89,7 @@ type AccountPool struct {
 	pacing      map[string]time.Time
 	cooldown    map[string]time.Time
 	onCapChange func()
+	minTierFn   func(model string) string
 }
 
 // NewAccountPool 创建绑定到持久化存储的账号池调度器。
@@ -102,6 +103,13 @@ func NewAccountPool(st *store.Store) *AccountPool {
 	}
 }
 
+// SetMinTierFunc 注入动态模型最低套餐查询器（由引擎根据活动 models.json 目录提供）。
+func (p *AccountPool) SetMinTierFunc(fn func(model string) string) {
+	p.mu.Lock()
+	p.minTierFn = fn
+	p.mu.Unlock()
+}
+
 // SetCapacityCallback 注册容量变化回调，在槽位释放或退避结束时唤醒排队请求。
 func (p *AccountPool) SetCapacityCallback(fn func()) {
 	p.mu.Lock()
@@ -109,33 +117,74 @@ func (p *AccountPool) SetCapacityCallback(fn func()) {
 	p.mu.Unlock()
 }
 
+// TierSatisfies 判断上游已确认的账号订阅等级是否满足模型要求的最低套餐门槛（min_tier）。
+func TierSatisfies(confirmedTier, minTier string) bool {
+	rank := func(t string) int {
+		switch t {
+		case "ultra":
+			return 3
+		case "pro":
+			return 2
+		case "plus":
+			return 1
+		default:
+			return 0
+		}
+	}
+	req := rank(minTier)
+	if req == 0 {
+		return true
+	}
+	return rank(confirmedTier) >= req
+}
+
+func defaultMinTierForModel(model string) string {
+	switch model {
+	case "gemini-carbon":
+		return "ultra"
+	case "gemini-neon":
+		return "pro"
+	default:
+		return "free"
+	}
+}
+
 // ModelRoutingAllowed 严格以上游已确认套餐等级（ConfirmedTier）为唯一真相源判断账号是否有资格承接目标模型：
-// - Free / Plus / Unknown：仅开放 gemini-auto、gemini-flash-lite、gemini-hydrogen
-// - Pro：额外开放 gemini-neon（排除 gemini-carbon）
+// - Free / Plus / Unknown：默认开放 free 档模型（gemini-auto / gemini-flash-lite / gemini-helium）
+// - Pro：额外开放 pro 档模型（如 gemini-neon）
 // - Ultra（含 ultra_pro）：全量开放（含 gemini-carbon）
 // 绝不因任何历史调用报错（rejected 状态）永久隐藏或拦截模型。
 func ModelRoutingAllowed(acc *store.AccountRecord, model string) bool {
+	return ModelRoutingAllowedForTier(acc, defaultMinTierForModel(model))
+}
+
+// ModelRoutingAllowedForTier 按显式 min_tier 门槛判断账号是否有资格承接目标模型。
+func ModelRoutingAllowedForTier(acc *store.AccountRecord, minTier string) bool {
 	if acc == nil || !acc.Enabled {
 		return false
 	}
 	if acc.AccessToken == "" && acc.RefreshToken == "" {
 		return false
 	}
-	tier := acc.Subscription.ConfirmedTier()
-	switch model {
-	case "gemini-carbon":
-		return tier == "ultra"
-	case "gemini-neon":
-		return tier == "pro" || tier == "ultra"
-	default:
-		return true
+	return TierSatisfies(acc.Subscription.ConfirmedTier(), minTier)
+}
+
+// ModelRoutingAllowed 按当前动态目录的 min_tier 规则判断账号是否有资格承接目标模型。
+func (p *AccountPool) ModelRoutingAllowed(acc *store.AccountRecord, model string) bool {
+	p.mu.Lock()
+	fn := p.minTierFn
+	p.mu.Unlock()
+	minTier := defaultMinTierForModel(model)
+	if fn != nil {
+		minTier = fn(model)
 	}
+	return ModelRoutingAllowedForTier(acc, minTier)
 }
 
 // HasEligibleAccount 检查当前是否至少有一个启用账号可路由到指定模型。
 func (p *AccountPool) HasEligibleAccount(model string) bool {
 	for _, acc := range p.store.ListAccounts() {
-		if ModelRoutingAllowed(acc, model) {
+		if p.ModelRoutingAllowed(acc, model) {
 			return true
 		}
 	}
@@ -148,9 +197,13 @@ func (p *AccountPool) EligibleAccountSet(model string) map[string]bool {
 	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	minTier := defaultMinTierForModel(model)
+	if p.minTierFn != nil {
+		minTier = p.minTierFn(model)
+	}
 	out := make(map[string]bool, len(accs))
 	for _, acc := range accs {
-		if !ModelRoutingAllowed(acc, model) {
+		if !ModelRoutingAllowedForTier(acc, minTier) {
 			continue
 		}
 		if p.isBusyOrPacedLocked(acc.ID, model, now) {
@@ -212,11 +265,16 @@ func (p *AccountPool) TryReserve(model, preferredID string, excludeIDs map[strin
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	minTier := defaultMinTierForModel(model)
+	if p.minTierFn != nil {
+		minTier = p.minTierFn(model)
+	}
+
 	tryAcc := func(acc *store.AccountRecord) *Reservation {
 		if excludeIDs != nil && excludeIDs[acc.ID] {
 			return nil
 		}
-		if !ModelRoutingAllowed(acc, model) {
+		if !ModelRoutingAllowedForTier(acc, minTier) {
 			return nil
 		}
 		if p.isBusyOrPacedLocked(acc.ID, model, now) {
