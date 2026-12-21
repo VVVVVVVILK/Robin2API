@@ -184,8 +184,15 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	// Responses API SSE streaming with heartbeat keepalive
 	sk := newStreamKeepalive(w, ": keepalive\n\n")
 	defer sk.Stop()
+	seq := 0
 	createdEmitted := false
+	msgItemAdded := false
+	textDeltaEmitted := false
 	emitNamed := func(event string, v any) error {
+		if m, ok := v.(map[string]any); ok {
+			m["sequence_number"] = seq
+			seq++
+		}
 		b, _ := json.Marshal(v)
 		return sk.WriteChunk([]byte(fmt.Sprintf("event: %s\ndata: %s\n\n", event, b)))
 	}
@@ -202,6 +209,40 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 				"created_at": created,
 				"status":     "in_progress",
 				"model":      spec.ID,
+				"output":     []any{},
+			},
+		})
+	}
+	ensureMessageItem := func() error {
+		if err := ensureCreated(); err != nil {
+			return err
+		}
+		if msgItemAdded {
+			return nil
+		}
+		msgItemAdded = true
+		if err := emitNamed("response.output_item.added", map[string]any{
+			"type":         "response.output_item.added",
+			"output_index": 0,
+			"item": map[string]any{
+				"id":      msgID,
+				"type":    "message",
+				"status":  "in_progress",
+				"role":    "assistant",
+				"content": []any{},
+			},
+		}); err != nil {
+			return err
+		}
+		return emitNamed("response.content_part.added", map[string]any{
+			"type":          "response.content_part.added",
+			"item_id":       msgID,
+			"output_index":  0,
+			"content_index": 0,
+			"part": map[string]any{
+				"type":        "output_text",
+				"text":        "",
+				"annotations": []any{},
 			},
 		})
 	}
@@ -210,9 +251,10 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		if delta == "" {
 			return nil
 		}
-		if err := ensureCreated(); err != nil {
+		if err := ensureMessageItem(); err != nil {
 			return err
 		}
+		textDeltaEmitted = true
 		return emitNamed("response.output_text.delta", map[string]any{
 			"type":          "response.output_text.delta",
 			"item_id":       msgID,
@@ -242,7 +284,23 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 
 	sk.Stop()
 	_ = ensureCreated()
-	if res.Text != "" {
+	fcIDs := make([]string, len(res.ToolCalls))
+	for i := range res.ToolCalls {
+		fcIDs[i] = "fc_" + randHex(8)
+	}
+	includeMsg := msgItemAdded || res.Text != "" || len(res.ToolCalls) == 0
+	nextOutputIdx := 0
+	if includeMsg {
+		_ = ensureMessageItem()
+		if !textDeltaEmitted && res.Text != "" {
+			_ = emitNamed("response.output_text.delta", map[string]any{
+				"type":          "response.output_text.delta",
+				"item_id":       msgID,
+				"output_index":  0,
+				"content_index": 0,
+				"delta":         res.Text,
+			})
+		}
 		_ = emitNamed("response.output_text.done", map[string]any{
 			"type":          "response.output_text.done",
 			"item_id":       msgID,
@@ -250,18 +308,95 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			"content_index": 0,
 			"text":          res.Text,
 		})
+		_ = emitNamed("response.content_part.done", map[string]any{
+			"type":          "response.content_part.done",
+			"item_id":       msgID,
+			"output_index":  0,
+			"content_index": 0,
+			"part": map[string]any{
+				"type":        "output_text",
+				"text":        res.Text,
+				"annotations": []any{},
+			},
+		})
+		_ = emitNamed("response.output_item.done", map[string]any{
+			"type":         "response.output_item.done",
+			"output_index": 0,
+			"item": map[string]any{
+				"id":     msgID,
+				"type":   "message",
+				"status": "completed",
+				"role":   "assistant",
+				"content": []map[string]any{
+					{
+						"type":        "output_text",
+						"text":        res.Text,
+						"annotations": []any{},
+					},
+				},
+			},
+		})
+		nextOutputIdx = 1
+	}
+	for i, tc := range res.ToolCalls {
+		outIdx := nextOutputIdx + i
+		fcID := fcIDs[i]
+		_ = emitNamed("response.output_item.added", map[string]any{
+			"type":         "response.output_item.added",
+			"output_index": outIdx,
+			"item": map[string]any{
+				"id":        fcID,
+				"type":      "function_call",
+				"status":    "in_progress",
+				"call_id":   tc.ID,
+				"name":      tc.Function.Name,
+				"arguments": "",
+			},
+		})
+		if tc.Function.Arguments != "" {
+			_ = emitNamed("response.function_call_arguments.delta", map[string]any{
+				"type":         "response.function_call_arguments.delta",
+				"item_id":      fcID,
+				"output_index": outIdx,
+				"delta":        tc.Function.Arguments,
+			})
+		}
+		_ = emitNamed("response.function_call_arguments.done", map[string]any{
+			"type":         "response.function_call_arguments.done",
+			"item_id":      fcID,
+			"output_index": outIdx,
+			"name":         tc.Function.Name,
+			"arguments":    tc.Function.Arguments,
+		})
+		_ = emitNamed("response.output_item.done", map[string]any{
+			"type":         "response.output_item.done",
+			"output_index": outIdx,
+			"item": map[string]any{
+				"id":        fcID,
+				"type":      "function_call",
+				"status":    "completed",
+			"call_id":   tc.ID,
+			"name":      tc.Function.Name,
+			"arguments": tc.Function.Arguments,
+			},
+		})
 	}
 	_ = emitNamed("response.completed", map[string]any{
 		"type":     "response.completed",
-		"response": buildResponsesPayload(respID, msgID, created, res),
+		"response": buildResponsesPayloadWithIDs(respID, msgID, fcIDs, includeMsg, created, res),
 	})
 	s.logInfo("Responses", "stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v%s", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), sk.KeepaliveFlushed(), formatAttrLog(res.Attribution))
 	s.recordTurnUsage("responses", res)
 }
 
 func buildResponsesPayload(respID, msgID string, created int64, res *engine.TurnResult) map[string]any {
-	var output []map[string]any
-	if res.Text != "" || len(res.ToolCalls) == 0 {
+	includeMsg := res.Text != "" || len(res.ToolCalls) == 0
+	return buildResponsesPayloadWithIDs(respID, msgID, nil, includeMsg, created, res)
+}
+
+func buildResponsesPayloadWithIDs(respID, msgID string, fcIDs []string, includeMsg bool, created int64, res *engine.TurnResult) map[string]any {
+	output := []map[string]any{}
+	if includeMsg {
 		output = append(output, map[string]any{
 			"id":     msgID,
 			"type":   "message",
@@ -269,15 +404,22 @@ func buildResponsesPayload(respID, msgID string, created int64, res *engine.Turn
 			"role":   "assistant",
 			"content": []map[string]any{
 				{
-					"type": "output_text",
-					"text": res.Text,
+					"type":        "output_text",
+					"text":        res.Text,
+					"annotations": []any{},
 				},
 			},
 		})
 	}
-	for _, tc := range res.ToolCalls {
+	for i, tc := range res.ToolCalls {
+		fcID := ""
+		if i < len(fcIDs) && fcIDs[i] != "" {
+			fcID = fcIDs[i]
+		} else {
+			fcID = "fc_" + randHex(8)
+		}
 		output = append(output, map[string]any{
-			"id":        "fc_" + randHex(8),
+			"id":        fcID,
 			"type":      "function_call",
 			"status":    "completed",
 			"call_id":   tc.ID,
