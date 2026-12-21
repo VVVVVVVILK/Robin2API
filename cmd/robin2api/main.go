@@ -117,59 +117,86 @@ func runServe(args []string) error {
 		return err
 	}
 
-	cfg, err := st.UpdateSettings(func(s *store.Settings) error {
-		if h := strings.TrimSpace(*hostFlag); h != "" {
-			s.Host = h
-		} else if eh := strings.TrimSpace(os.Getenv("ROBIN_HOST")); eh != "" {
-			s.Host = eh
+	before := st.Settings()
+	desired := before
+	if h := strings.TrimSpace(*hostFlag); h != "" {
+		desired.Host = h
+	} else if eh := strings.TrimSpace(os.Getenv("ROBIN_HOST")); eh != "" {
+		desired.Host = eh
+	}
+	if *portFlag > 0 {
+		desired.Port = *portFlag
+	} else if ep := strings.TrimSpace(os.Getenv("ROBIN_PORT")); ep != "" {
+		if p, err := strconv.Atoi(ep); err == nil && p >= 1 && p <= 65535 {
+			desired.Port = p
 		}
-		if *portFlag > 0 {
-			s.Port = *portFlag
-		} else if ep := strings.TrimSpace(os.Getenv("ROBIN_PORT")); ep != "" {
-			if p, err := strconv.Atoi(ep); err == nil && p >= 1 && p <= 65535 {
-				s.Port = p
-			}
+	}
+	if p := strings.TrimSpace(*proxyFlag); p != "" {
+		desired.OutboundProxy = p
+	} else if ep := strings.TrimSpace(os.Getenv("ROBIN_PROXY")); ep != "" {
+		desired.OutboundProxy = ep
+	}
+	if v := strings.TrimSpace(os.Getenv("ROBIN_PREFIX_CACHE")); v == "1" || strings.EqualFold(v, "true") {
+		desired.PrefixCacheEnabled = true
+	} else if v == "0" || strings.EqualFold(v, "false") {
+		desired.PrefixCacheEnabled = false
+	}
+	if v := strings.TrimSpace(os.Getenv("ROBIN_QUEUE_WAIT_MS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			desired.QueueWaitMs = n
 		}
-		if p := strings.TrimSpace(*proxyFlag); p != "" {
-			s.OutboundProxy = p
-		} else if ep := strings.TrimSpace(os.Getenv("ROBIN_PROXY")); ep != "" {
-			s.OutboundProxy = ep
+	}
+	if v := strings.TrimSpace(os.Getenv("ROBIN_QUEUE_MAX_PENDING")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			desired.QueueMaxPending = n
 		}
-		if v := strings.TrimSpace(os.Getenv("ROBIN_PREFIX_CACHE")); v == "1" || strings.EqualFold(v, "true") {
-			s.PrefixCacheEnabled = true
-		} else if v == "0" || strings.EqualFold(v, "false") {
-			s.PrefixCacheEnabled = false
+	}
+	if v := strings.TrimSpace(os.Getenv("ROBIN_POST_TEXT_IDLE_GRACE_MS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			desired.PostTextIdleGraceMs = n
 		}
-		if v := strings.TrimSpace(os.Getenv("ROBIN_QUEUE_WAIT_MS")); v != "" {
-			if n, err := strconv.Atoi(v); err == nil {
-				s.QueueWaitMs = n
-			}
+	}
+	if v := strings.TrimSpace(os.Getenv("ROBIN_DOWNGRADE_BACKOFF_RETRIES")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			desired.DowngradeBackoffRetries = n
 		}
-		if v := strings.TrimSpace(os.Getenv("ROBIN_QUEUE_MAX_PENDING")); v != "" {
-			if n, err := strconv.Atoi(v); err == nil {
-				s.QueueMaxPending = n
-			}
+	}
+	if v := strings.TrimSpace(os.Getenv("ROBIN_NATIVE_YOUTUBE")); v == "1" || strings.EqualFold(v, "true") {
+		desired.NativeYoutubeEnabled = true
+	}
+	if v := strings.TrimSpace(os.Getenv("ROBIN_LOG_LEVEL")); v != "" {
+		desired.LogLevel = strings.ToLower(v)
+	}
+
+	settingsChanged := desired.Host != before.Host ||
+		desired.Port != before.Port ||
+		desired.OutboundProxy != before.OutboundProxy ||
+		desired.PrefixCacheEnabled != before.PrefixCacheEnabled ||
+		desired.QueueWaitMs != before.QueueWaitMs ||
+		desired.QueueMaxPending != before.QueueMaxPending ||
+		desired.PostTextIdleGraceMs != before.PostTextIdleGraceMs ||
+		desired.DowngradeBackoffRetries != before.DowngradeBackoffRetries ||
+		desired.NativeYoutubeEnabled != before.NativeYoutubeEnabled ||
+		desired.LogLevel != before.LogLevel
+
+	cfg := before
+	if settingsChanged {
+		cfg, err = st.UpdateSettings(func(s *store.Settings) error {
+			s.Host = desired.Host
+			s.Port = desired.Port
+			s.OutboundProxy = desired.OutboundProxy
+			s.PrefixCacheEnabled = desired.PrefixCacheEnabled
+			s.QueueWaitMs = desired.QueueWaitMs
+			s.QueueMaxPending = desired.QueueMaxPending
+			s.PostTextIdleGraceMs = desired.PostTextIdleGraceMs
+			s.DowngradeBackoffRetries = desired.DowngradeBackoffRetries
+			s.NativeYoutubeEnabled = desired.NativeYoutubeEnabled
+			s.LogLevel = desired.LogLevel
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		if v := strings.TrimSpace(os.Getenv("ROBIN_POST_TEXT_IDLE_GRACE_MS")); v != "" {
-			if n, err := strconv.Atoi(v); err == nil {
-				s.PostTextIdleGraceMs = n
-			}
-		}
-		if v := strings.TrimSpace(os.Getenv("ROBIN_DOWNGRADE_BACKOFF_RETRIES")); v != "" {
-			if n, err := strconv.Atoi(v); err == nil {
-				s.DowngradeBackoffRetries = n
-			}
-		}
-		if v := strings.TrimSpace(os.Getenv("ROBIN_NATIVE_YOUTUBE")); v == "1" || strings.EqualFold(v, "true") {
-			s.NativeYoutubeEnabled = true
-		}
-		if v := strings.TrimSpace(os.Getenv("ROBIN_LOG_LEVEL")); v != "" {
-			s.LogLevel = v
-		}
-		return nil
-	})
-	if err != nil {
-		return err
 	}
 
 	logger := logging.New(cfg.LogLevel, 600)
