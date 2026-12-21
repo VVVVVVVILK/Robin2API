@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -23,8 +24,11 @@ import (
 )
 
 const (
-	adminCookieName = "robin2api_console_sid"
-	sessionTTL      = 24 * time.Hour
+	adminCookieName     = "robin2api_console_sid"
+	sessionTTL          = 24 * time.Hour
+	adminLoginWindow    = 5 * time.Minute
+	adminLoginMaxFails  = 10
+	adminLoginMaxTracked = 256
 )
 
 type adminSession struct {
@@ -173,6 +177,87 @@ func (s *Server) handleAdminSetup(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func clientIPForRateLimit(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err == nil && strings.TrimSpace(host) != "" {
+		return strings.TrimSpace(host)
+	}
+	return strings.TrimSpace(remoteAddr)
+}
+
+func (s *Server) pruneLoginFailsLocked(ip string, now time.Time) []time.Time {
+	cutoff := now.Add(-adminLoginWindow)
+	entries := s.loginFails[ip]
+	kept := entries[:0]
+	for _, ts := range entries {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.loginFails, ip)
+		return nil
+	}
+	s.loginFails[ip] = kept
+	return kept
+}
+
+func (s *Server) checkLoginRateLimit(ip string, now time.Time) int {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginFails == nil {
+		return 0
+	}
+	kept := s.pruneLoginFailsLocked(ip, now)
+	if len(kept) < adminLoginMaxFails {
+		return 0
+	}
+	wait := kept[0].Add(adminLoginWindow).Sub(now)
+	if wait <= 0 {
+		return 1
+	}
+	secs := int(wait.Seconds())
+	if wait%time.Second != 0 {
+		secs++
+	}
+	if secs < 1 {
+		secs = 1
+	}
+	return secs
+}
+
+func (s *Server) recordLoginFailure(ip string, now time.Time) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginFails == nil {
+		s.loginFails = make(map[string][]time.Time)
+	}
+	if len(s.loginFails) >= adminLoginMaxTracked {
+		cutoff := now.Add(-adminLoginWindow)
+		for k, list := range s.loginFails {
+			if len(list) == 0 || !list[len(list)-1].After(cutoff) {
+				delete(s.loginFails, k)
+			}
+		}
+		if len(s.loginFails) >= adminLoginMaxTracked {
+			for k := range s.loginFails {
+				if k != ip {
+					delete(s.loginFails, k)
+					break
+				}
+			}
+		}
+	}
+	kept := s.pruneLoginFailsLocked(ip, now)
+	s.loginFails[ip] = append(kept, now)
+}
+
+func (s *Server) clearLoginFailures(ip string) {
+	s.loginMu.Lock()
+	delete(s.loginFails, ip)
+	s.loginMu.Unlock()
+}
+
 func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
@@ -180,6 +265,13 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Engine.Store.NeedsSetup() {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": "ROBIN_INIT_REQUIRED", "message": "请先设置初始管理员密码"}})
+		return
+	}
+	ip := clientIPForRateLimit(r.RemoteAddr)
+	now := time.Now()
+	if retrySec := s.checkLoginRateLimit(ip, now); retrySec > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{"code": "ROBIN_LOGIN_RATE_LIMITED", "message": "登录失败次数过多，请稍后重试"}})
 		return
 	}
 	var body struct {
@@ -190,10 +282,12 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.Engine.Store.VerifyAdminPassword(body.Password) {
+		s.recordLoginFailure(ip, now)
 		s.logWarn("Admin", "管理台登录失败：密码错误 (remote=%s)", r.RemoteAddr)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{"code": "ROBIN_SECRET_MISMATCH", "message": "管理员密码错误"}})
 		return
 	}
+	s.clearLoginFailures(ip)
 	sess := s.issueSession(w)
 	s.logInfo("Admin", "管理员登录控制台成功")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1257,6 +1351,10 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "terms": ti})
 
 	case action == "test" && r.Method == http.MethodPost:
+		if _, ok := s.Engine.Store.GetAccount(accID); !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_ACCOUNT_MISSING"}})
+			return
+		}
 		var body struct {
 			Model  string `json:"model"`
 			Prompt string `json:"prompt"`
@@ -1272,16 +1370,16 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 		msgs := []cache.ChatMessage{{Role: "user", Content: body.Prompt}}
 		sysPrompt, fullPrompt, _ := assembleTurnPrompt(msgs, pol, nil)
 		res, err := s.Engine.ExecuteTurn(r.Context(), engine.TurnRequest{
-			OwnerID:       "admin_test",
-			Partition:     "admin",
-			SessionHint:   accID,
-			Model:         body.Model,
-			ThinkingLevel: 1,
-			Messages:      msgs,
-			SystemPrompt:  sysPrompt,
-			FullPrompt:    fullPrompt,
-			Policy:        pol,
-			StoreDisabled: true,
+			OwnerID:        "admin_test",
+			Partition:      "admin",
+			ForceAccountID: accID,
+			Model:          body.Model,
+			ThinkingLevel:  1,
+			Messages:       msgs,
+			SystemPrompt:   sysPrompt,
+			FullPrompt:     fullPrompt,
+			Policy:         pol,
+			StoreDisabled:  true,
 		})
 		if err != nil {
 			s.logWarn("Test", "账号 %s 冒烟测试失败 (%s): %v", accID, body.Model, err)

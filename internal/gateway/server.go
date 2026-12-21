@@ -39,6 +39,8 @@ type Server struct {
 	reqDay        string
 	todayRequests int64
 	totalRequests int64
+	loginMu       sync.Mutex
+	loginFails    map[string][]time.Time
 }
 
 // NewServer 创建并装配默认日志配置的 HTTP 网关服务。
@@ -68,9 +70,10 @@ func NewServerWithLogger(eng *engine.Engine, logger *logging.Logger) *Server {
 		Logger:    logger,
 		Updater:   updater.NewChecker(Version, updater.ResolveRepoFromEnv(), updClient, logger),
 		Usage:     usageTracker,
-		StartedAt: time.Now(),
-		sessions:  make(map[string]*adminSession),
-		flows:     make(map[string]*managedOAuthFlow),
+		StartedAt:  time.Now(),
+		sessions:   make(map[string]*adminSession),
+		flows:      make(map[string]*managedOAuthFlow),
+		loginFails: make(map[string][]time.Time),
 	}
 	mux := http.NewServeMux()
 
