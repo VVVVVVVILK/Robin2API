@@ -171,3 +171,63 @@ func TestReason8DowngradeCodeAndBackoffBounds(t *testing.T) {
 		t.Fatalf("attempt 1 backoff out of 9000ms±15%% range: %v", d1)
 	}
 }
+
+func TestAdmissionQueueDistinctErrorCodes(t *testing.T) {
+	st, err := store.Open(t.TempDir(), "admin123")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	_, _ = st.UpsertAccount(&store.AccountRecord{
+		ID: "acc_single", Email: "pro@example.com", Subject: "sub_single", Enabled: true, AccessToken: "t1",
+		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "pro"},
+	})
+	pool := NewAccountPool(st)
+
+	// 1. waitMs == 0 -> ROBIN_POOL_BUSY
+	qBusy := NewAdmissionQueue(pool, func() (int, int, int) { return 1, 0, 1 })
+	g, err := qBusy.Acquire(context.Background(), "gemini-neon", "", 100)
+	if err != nil {
+		t.Fatalf("initial acquire failed: %v", err)
+	}
+	if _, err := qBusy.Acquire(context.Background(), "gemini-neon", "", 100); err == nil {
+		t.Fatal("expected ROBIN_POOL_BUSY when waitMs=0")
+	} else if qe, ok := IsQueueError(err); !ok || qe.Code != "ROBIN_POOL_BUSY" {
+		t.Fatalf("expected ROBIN_POOL_BUSY, got %v", err)
+	}
+	g.Release()
+
+	// 2. Wait timeout -> ROBIN_QUEUE_TIMEOUT
+	qTimeout := NewAdmissionQueue(pool, func() (int, int, int) { return 1, 40, 2 })
+	g, err = qTimeout.Acquire(context.Background(), "gemini-neon", "", 100)
+	if err != nil {
+		t.Fatalf("initial acquire failed: %v", err)
+	}
+	if _, err := qTimeout.Acquire(context.Background(), "gemini-neon", "", 100); err == nil {
+		t.Fatal("expected ROBIN_QUEUE_TIMEOUT")
+	} else if qe, ok := IsQueueError(err); !ok || qe.Code != "ROBIN_QUEUE_TIMEOUT" {
+		t.Fatalf("expected ROBIN_QUEUE_TIMEOUT, got %v", err)
+	}
+	g.Release()
+
+	// 3. Queue full -> ROBIN_QUEUE_FULL
+	qFull := NewAdmissionQueue(pool, func() (int, int, int) { return 1, 500, 1 })
+	g, err = qFull.Acquire(context.Background(), "gemini-neon", "", 100)
+	if err != nil {
+		t.Fatalf("initial acquire failed: %v", err)
+	}
+	waitErrCh := make(chan error, 1)
+	go func() {
+		_, wErr := qFull.Acquire(context.Background(), "gemini-neon", "", 100)
+		waitErrCh <- wErr
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if _, err := qFull.Acquire(context.Background(), "gemini-neon", "", 100); err == nil {
+		t.Fatal("expected ROBIN_QUEUE_FULL")
+	} else if qe, ok := IsQueueError(err); !ok || qe.Code != "ROBIN_QUEUE_FULL" {
+		t.Fatalf("expected ROBIN_QUEUE_FULL, got %v", err)
+	}
+	g.Release()
+	if wErr := <-waitErrCh; wErr != nil {
+		t.Fatalf("first waiter should succeed after release, got %v", wErr)
+	}
+}
