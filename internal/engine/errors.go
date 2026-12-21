@@ -60,6 +60,8 @@ func defaultTurnErrorMessage(code string) string {
 		return "上游账号额度已耗尽或触发限流冷却"
 	case "ROBIN_QUOTA_TRANSIENT":
 		return "上游触发临时限流，请稍后重试"
+	case "ROBIN_AUTH_EXPIRED":
+		return "账号登录凭据已失效，请在「账号管理」重新登录授权"
 	case "ROBIN_UPSTREAM_FORBIDDEN":
 		return "上游拒绝访问（账号凭证失效或无权限，请检查并重新授权）"
 	case "ROBIN_UPSTREAM_PRECONDITION":

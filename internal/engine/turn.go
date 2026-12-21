@@ -256,6 +256,7 @@ type TurnRequest struct {
 	OwnerID        string
 	Partition      string // "chat" | "responses" | "mcp"
 	SessionHint    string
+	ForceAccountID string // 可选：强制仅使用指定账号且禁用跨号故障切换（如管理台单账号冒烟测试）
 	Model          string
 	ThinkingLevel  int
 	Messages       []cache.ChatMessage
@@ -309,6 +310,7 @@ type Engine struct {
 
 	refreshMu    sync.Mutex
 	refreshLocks map[string]*sync.Mutex
+	deleteSem    chan struct{}
 }
 
 // New 构造并初始化核心调度引擎。
@@ -337,6 +339,7 @@ func New(st *store.Store, dialer *proxy.Dialer) *Engine {
 		HTTPClient:   httpClient,
 		RobinOrigin:  wire.RobinOrigin,
 		refreshLocks: make(map[string]*sync.Mutex),
+		deleteSem:    make(chan struct{}, 8),
 	}
 }
 
@@ -524,30 +527,54 @@ func (e *Engine) ExecuteTurn(ctx context.Context, req TurnRequest) (*TurnResult,
 		}
 	}
 
-	preferredAcc := ""
-	if prefixEnabled && plan.CanHit {
-		preferredAcc = e.PrefixCache.LookupAccount(req.OwnerID, req.Partition, plan.PrefixHash)
-	}
-	if preferredAcc == "" {
-		preferredAcc = e.Pool.StickyAccount(req.OwnerID, req.SessionHint)
-	}
-
-	grant, err := e.Queue.Acquire(ctx, req.Model, preferredAcc, req.RawBodyBytes)
-	if err != nil {
-		if qe, ok := scheduler.IsQueueError(err); ok {
-			return nil, &TurnError{Code: qe.Code, Status: qe.Status, RetryAfter: qe.RetryAfter}
+	var activeRes *scheduler.Reservation
+	var queueWaitMs int64
+	if req.ForceAccountID != "" {
+		targetAcc, exists := e.Store.GetAccount(req.ForceAccountID)
+		if !exists || targetAcc == nil {
+			return nil, &TurnError{Code: "ROBIN_ACCOUNT_MISSING", Status: 404, Message: "指定的 Google 账号不存在"}
 		}
-		return nil, &TurnError{Code: "ROBIN_POOL_BUSY", Status: 429, Message: err.Error()}
+		if !e.Pool.ModelRoutingAllowed(targetAcc, req.Model) {
+			return nil, &TurnError{Code: "ROBIN_MODEL_TIER_REQUIRED", Status: 403, Message: fmt.Sprintf("指定账号不满足 %s 调用条件或已禁用", req.Model)}
+		}
+		forcedRes := e.Pool.TryReserveAccount(req.Model, req.ForceAccountID)
+		if forcedRes == nil {
+			return nil, &TurnError{Code: "ROBIN_POOL_BUSY", Status: 429, Message: "指定账号当前繁忙或处于冷却中，请稍后重试"}
+		}
+		activeRes = forcedRes
+		defer func() {
+			if activeRes != nil {
+				activeRes.Release()
+			}
+		}()
+	} else {
+		preferredAcc := ""
+		if prefixEnabled && plan.CanHit {
+			preferredAcc = e.PrefixCache.LookupAccount(req.OwnerID, req.Partition, plan.PrefixHash)
+		}
+		if preferredAcc == "" {
+			preferredAcc = e.Pool.StickyAccount(req.OwnerID, req.SessionHint)
+		}
+
+		grant, err := e.Queue.Acquire(ctx, req.Model, preferredAcc, req.RawBodyBytes)
+		if err != nil {
+			if qe, ok := scheduler.IsQueueError(err); ok {
+				return nil, &TurnError{Code: qe.Code, Status: qe.Status, RetryAfter: qe.RetryAfter}
+			}
+			return nil, &TurnError{Code: "ROBIN_POOL_BUSY", Status: 429, Message: err.Error()}
+		}
+		defer grant.Release()
+		queueWaitMs = grant.QueueWaitMs
+		activeRes = grant.Reservation
+		defer func() {
+			if activeRes != nil && activeRes != grant.Reservation {
+				activeRes.Release()
+			}
+		}()
 	}
-	defer grant.Release()
 
 	// 主执行循环：支持前缀缓存回退、工具格式自动修复、空响应重试、切号容错与短时退避。
-	activeRes := grant.Reservation
-	defer func() {
-		if activeRes != nil && activeRes != grant.Reservation {
-			activeRes.Release()
-		}
-	}()
+	initialRes := activeRes
 
 	triedAccounts := map[string]bool{activeRes.Account.ID: true}
 	termsRetried := map[string]bool{}
@@ -574,9 +601,9 @@ func (e *Engine) ExecuteTurn(ctx context.Context, req TurnRequest) (*TurnResult,
 		}
 
 		seedGuard := e.PrefixCache.CaptureGuard(req.OwnerID, acc.ID)
-		res, turnErr := e.runSingleAttempt(ctx, req, spec, acc, plan, lease, prefixState, seedGuard, grant.QueueWaitMs)
+		res, turnErr := e.runSingleAttempt(ctx, req, spec, acc, plan, lease, prefixState, seedGuard, queueWaitMs)
 		if turnErr == nil {
-			if req.SessionHint != "" {
+			if req.SessionHint != "" && req.ForceAccountID == "" {
 				e.Pool.BindSticky(req.OwnerID, req.SessionHint, acc.ID)
 			}
 			return res, nil
@@ -587,9 +614,9 @@ func (e *Engine) ExecuteTurn(ctx context.Context, req TurnRequest) (*TurnResult,
 		if lease != nil && !turnErr.ResponseStarted && canPrefixFallback {
 			lease.Invalidate()
 			e.PrefixCache.RecordFallback()
-			res2, err2 := e.runSingleAttempt(ctx, req, spec, acc, plan, nil, "fallback", seedGuard, grant.QueueWaitMs)
+			res2, err2 := e.runSingleAttempt(ctx, req, spec, acc, plan, nil, "fallback", seedGuard, queueWaitMs)
 			if err2 == nil {
-				if req.SessionHint != "" {
+				if req.SessionHint != "" && req.ForceAccountID == "" {
 					e.Pool.BindSticky(req.OwnerID, req.SessionHint, acc.ID)
 				}
 				return res2, nil
@@ -641,24 +668,26 @@ func (e *Engine) ExecuteTurn(ctx context.Context, req TurnRequest) (*TurnResult,
 			e.Pool.MarkQuotaCooldown(acc.ID, req.Model, 2*time.Minute)
 		}
 
-		// 经验证的空响应允许自动重试一次（优先切换其他可用账号）。
+		// 经验证的空响应允许自动重试一次（非指定账号时优先切换其他可用账号）。
 		if turnErr.VerifiedEmpty && emptyRetries < 1 {
 			emptyRetries++
-			if alt := e.Pool.TryReserve(req.Model, "", triedAccounts); alt != nil {
-				if activeRes != grant.Reservation {
-					activeRes.Release()
+			if req.ForceAccountID == "" {
+				if alt := e.Pool.TryReserve(req.Model, "", triedAccounts); alt != nil {
+					if activeRes != initialRes {
+						activeRes.Release()
+					}
+					activeRes = alt
+					triedAccounts[alt.Account.ID] = true
 				}
-				activeRes = alt
-				triedAccounts[alt.Account.ID] = true
 			}
 			continue
 		}
 
 		// 遇到限流、上游瞬时故障或前置条件不满足时尝试切换到池内其他账号。
-		canFailover := turnErr.Status == 429 || turnErr.Status == 503 || turnErr.Status == 502 || turnErr.Status == 504 || turnErr.PreconditionFail
+		canFailover := req.ForceAccountID == "" && (turnErr.Status == 429 || turnErr.Status == 503 || turnErr.Status == 502 || turnErr.Status == 504 || turnErr.PreconditionFail)
 		if canFailover {
 			if alt := e.Pool.TryReserve(req.Model, "", triedAccounts); alt != nil {
-				if activeRes != grant.Reservation {
+				if activeRes != initialRes {
 					activeRes.Release()
 				}
 				activeRes = alt
@@ -784,7 +813,7 @@ func (e *Engine) runSingleAttempt(
 		return nil, &TurnError{Code: "ROBIN_QUOTA_DEPLETED", Status: 429, Message: "上游额度暂时耗尽，请稍后重试或切换账号"}
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: http.StatusUnauthorized, Message: "账号登录凭据已失效，请在「账号管理」重新登录授权"}
+		return nil, &TurnError{Code: "ROBIN_AUTH_EXPIRED", Status: http.StatusUnauthorized, Message: "账号登录凭据已失效，请在「账号管理」重新登录授权"}
 	}
 	if resp.StatusCode == http.StatusForbidden {
 		return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: http.StatusForbidden, Message: classifyForbiddenMessage(extractGRPCMessage(resp))}
@@ -1139,7 +1168,7 @@ readLoop:
 			return nil, &TurnError{Code: "ROBIN_QUOTA_DEPLETED", Status: 429, Message: "上游额度暂时耗尽，请稍后重试或切换账号", ResponseStarted: responseStarted}
 		}
 		if grpcStatus == 16 {
-			return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: 401, Message: "账号登录凭据已失效，请在「账号管理」重新登录授权", ResponseStarted: responseStarted}
+			return nil, &TurnError{Code: "ROBIN_AUTH_EXPIRED", Status: 401, Message: "账号登录凭据已失效，请在「账号管理」重新登录授权", ResponseStarted: responseStarted}
 		}
 		if grpcStatus == 7 {
 			return nil, &TurnError{Code: "ROBIN_UPSTREAM_FORBIDDEN", Status: 403, Message: classifyForbiddenMessage(grpcMsg), ResponseStarted: responseStarted}
@@ -1280,11 +1309,26 @@ readLoop:
 			}
 			rpcClient = &cp
 		}
-		go func(cli *oauth.RobinRPCClient, tok, cid string) {
-			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cleanCancel()
-			_ = cli.DeleteConversation(cleanCtx, tok, cid)
-		}(rpcClient, token, lastConvID)
+		sem := e.deleteSem
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+				go func(cli *oauth.RobinRPCClient, tok, cid string) {
+					defer func() { <-sem }()
+					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cleanCancel()
+					_ = cli.DeleteConversation(cleanCtx, tok, cid)
+				}(rpcClient, token, lastConvID)
+			default:
+				// 后台清理并发已满时丢弃本次清理，避免协程堆积。
+			}
+		} else {
+			go func(cli *oauth.RobinRPCClient, tok, cid string) {
+				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cleanCancel()
+				_ = cli.DeleteConversation(cleanCtx, tok, cid)
+			}(rpcClient, token, lastConvID)
+		}
 	}
 
 	finishReason := "stop"
