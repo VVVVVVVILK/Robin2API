@@ -650,19 +650,39 @@ func (s *Store) AuthenticateAPIKey(token string) (*APIKeyRecord, bool) {
 		return nil, false
 	}
 	digest := sha256Hex(token)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var (
+		matchedID    string
+		prevLastUsed string
+		cp           APIKeyRecord
+		found        bool
+	)
+	s.mu.RLock()
 	for _, rec := range s.state.APIKeys {
 		if rec.Revoked {
 			continue
 		}
 		if subtle.ConstantTimeCompare([]byte(rec.Hash), []byte(digest)) == 1 {
-			rec.LastUsedAt = time.Now().Format("2006-01-02 15:04:05")
-			cp := *rec
-			return &cp, true
+			matchedID = rec.ID
+			prevLastUsed = rec.LastUsedAt
+			cp = *rec
+			found = true
+			break
 		}
 	}
-	return nil, false
+	s.mu.RUnlock()
+	if !found {
+		return nil, false
+	}
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	cp.LastUsedAt = nowStr
+	if prevLastUsed != nowStr {
+		s.mu.Lock()
+		if rec, ok := s.state.APIKeys[matchedID]; ok && !rec.Revoked {
+			rec.LastUsedAt = nowStr
+		}
+		s.mu.Unlock()
+	}
+	return &cp, true
 }
 
 // RevokeAPIKey marks an API key as revoked.
