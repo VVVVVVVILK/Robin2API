@@ -48,3 +48,65 @@ func TestRunLoginOfflinePrintsAuthURLAndCancelsCleanly(t *testing.T) {
 		t.Fatalf("expected PKCE code_challenge in CLI output, got:\n%s", printed)
 	}
 }
+
+func TestRunLiveLoginAcceptsConsoleSessionCookie(t *testing.T) {
+	const testPass = "cli-test-pass"
+	const testCSRF = "csrf-token-123"
+	const cookieName = "robin2api_console_sid"
+	const cookieVal = "sid-test-value"
+
+	loggedOut := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/healthz":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/console/auth/login":
+			http.SetCookie(w, &http.Cookie{
+				Name:     cookieName,
+				Value:    cookieVal,
+				Path:     "/",
+				HttpOnly: true,
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"authenticated":true,"csrf_token":"` + testCSRF + `"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/console/accounts/oauth/begin":
+			c, err := r.Cookie(cookieName)
+			if err != nil || c.Value != cookieVal || r.Header.Get("X-CSRF-Token") != testCSRF {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"flow_id":"flow_1","authorization_url":"https://accounts.google.com/o/oauth2/auth","redirect_uri":"http://127.0.0.1:8080"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/console/accounts/oauth/flow_1/callback":
+			c, err := r.Cookie(cookieName)
+			if err != nil || c.Value != cookieVal || r.Header.Get("X-CSRF-Token") != testCSRF {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"completed","account":{"id":"acc_1","email":"demo@example.test"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/console/auth/logout":
+			loggedOut = true
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("ROBIN_ADMIN_PASSWORD", testPass)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var out bytes.Buffer
+	err := RunLogin(ctx, []string{"--url", srv.URL}, strings.NewReader("http://127.0.0.1:8080/?state=s&code=c\n"), &out)
+	if err != nil {
+		t.Fatalf("RunLogin live mode failed: %v\noutput:\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "demo@example.test") {
+		t.Fatalf("expected signed-in email in output, got:\n%s", out.String())
+	}
+	if !loggedOut {
+		t.Fatal("expected live login flow to call logout on exit")
+	}
+}
