@@ -9,6 +9,7 @@ import (
 
 const (
 	resultEnvelopeTag = "[Caller tool result]"
+	xmlToolCallTag    = "<tool_call>"
 	maxStreamBytes    = 8 * 1024 * 1024
 )
 
@@ -273,6 +274,25 @@ func trimEnvelopePreview(s string) int {
 	return -1
 }
 
+// trimXMLToolCallPreview holds back <tool_call> tags (and partial trailing prefixes)
+// when tools are enabled so fallback XML tool calls do not leak into streamed prose.
+func trimXMLToolCallPreview(s string) int {
+	low := strings.ToLower(s)
+	if idx := strings.Index(low, xmlToolCallTag); idx >= 0 {
+		return idx
+	}
+	for i := len(low) - 1; i >= 0; i-- {
+		if low[i] != '<' {
+			continue
+		}
+		suffix := low[i:]
+		if len(suffix) < len(xmlToolCallTag) && strings.HasPrefix(xmlToolCallTag, suffix) {
+			return i
+		}
+		break
+	}
+	return -1
+}
 // Push appends incoming text and returns any finalized content or tool call events.
 func (sp *Splitter) Push(delta string) ([]SplitEvent, error) {
 	if sp.done {
@@ -330,6 +350,11 @@ func (sp *Splitter) Preview() string {
 		return ""
 	}
 	safe := sp.scanPreviewSlice(sp.buf)
+	if sp.rules != nil && sp.rules.Enabled && sp.openTicks == 0 {
+		if cut := trimXMLToolCallPreview(safe); cut >= 0 {
+			safe = safe[:cut]
+		}
+	}
 	if sp.callTotal > 0 {
 		if cut := trimEnvelopePreview(safe); cut >= 0 {
 			safe = safe[:cut]

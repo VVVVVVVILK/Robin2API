@@ -22,7 +22,12 @@ const (
 	DefaultIdleTTL            = 20 * time.Minute
 	DefaultMaxAge             = 50 * time.Minute
 	DefaultMaxTurnsPerConv    = 48
+	DefaultCleanupBlockTTL    = 24 * time.Hour
+	DefaultMaxCleanupBlocked  = 4096
 	MaxPromptBytes            = 4 * 1024 * 1024
+	CompactThreshold          = MaxPromptBytes * 7 / 8
+	// Only long histories receive a short grace period for client compaction.
+	compactionGraceTurns = 8
 )
 
 var strictToolCallIDRE = regexp.MustCompile(`^call([0-9a-f]{24})$`)
@@ -46,16 +51,16 @@ type ChatMessage struct {
 
 // PlanInput 携带判定前缀缓存是否可命中或写入种子所需的请求上下文。
 type PlanInput struct {
-	Model          string
-	ThinkingLevel  int
-	Messages       []ChatMessage
-	Policy         *toolproto.Policy
-	StoreDisabled  bool
-	HasImages      bool
-	HasStructured  bool
-	NativeSearch   bool
-	NativeYoutube  bool
-	FullPromptLen  int
+	Model         string
+	ThinkingLevel int
+	Messages      []ChatMessage
+	Policy        *toolproto.Policy
+	StoreDisabled bool
+	HasImages     bool
+	HasStructured bool
+	NativeSearch  bool
+	NativeYoutube bool
+	FullPromptLen int
 }
 
 // ContinuationPlan 描述当前请求是否可复用已缓存会话游标或写入新游标。
@@ -173,11 +178,12 @@ func BuildPlan(in PlanInput) ContinuationPlan {
 		forced = in.Policy.ForcedName
 	}
 	polBytes, _ := json.Marshal(map[string]any{
-		"model":    in.Model,
-		"thinking": in.ThinkingLevel,
-		"tools":    serializedTools,
-		"choice":   choiceMode,
-		"forced":   forced,
+		"model":       in.Model,
+		"thinking":    in.ThinkingLevel,
+		"tools":       serializedTools,
+		"choice":      choiceMode,
+		"forced":      forced,
+		"single_call": in.Policy != nil && in.Policy.SingleCall,
 	})
 	phSum := sha256.Sum256(polBytes)
 	policyHash := hex.EncodeToString(phSum[:])
@@ -278,6 +284,10 @@ type StatsSnapshot struct {
 	Entries        int   `json:"entries"`
 	MaxEntries     int   `json:"max_entries"`
 	Leased         int   `json:"leased"`
+	BusyMisses     int64 `json:"busy_misses"`
+	NotFoundMisses int64 `json:"not_found_misses"`
+	TurnRotations  int64 `json:"turn_rotations"`
+	AgeRotations   int64 `json:"age_rotations"`
 	Hits           int64 `json:"hits"`
 	Misses         int64 `json:"misses"`
 	Seeds          int64 `json:"seeds"`
@@ -300,10 +310,12 @@ type Lease struct {
 	partition  string
 	generation uint64
 	guard      Guard
+	scoped     bool
 	finished   bool
 }
 
 type cursorEntry struct {
+	grace      bool
 	key        string
 	owner      string
 	partition  string
@@ -321,23 +333,35 @@ type cursorEntry struct {
 
 // PrefixCache 是仅驻留内存、按进程随机 HMAC 隔离的单写租约会话游标缓存。
 type PrefixCache struct {
-	mu            sync.Mutex
-	secret        []byte
-	maxEntries    int
-	maxPerOwner   int
-	idleTTL       time.Duration
-	maxAge        time.Duration
-	maxTurns      int
-	now           func() time.Time
+	mu          sync.Mutex
+	secret      []byte
+	maxEntries  int
+	maxPerOwner int
+	idleTTL     time.Duration
+	maxAge      time.Duration
+	maxTurns    int
+	cleanupBlockTTL   time.Duration
+	maxCleanupBlocked int
+	now         func() time.Time
 
-	ll            *list.List
-	byKey         map[string]*cursorEntry
-	byConvID      map[string]*cursorEntry
-	ownerCounts   map[string]int
-	epoch         uint64
-	ownerEpochs   map[string]uint64
-	accountEpochs map[string]uint64
+	ll                 *list.List
+	byKey              map[string]*cursorEntry
+	byConvID           map[string]*cursorEntry
+	byAccountConv      map[string]map[string]*cursorEntry
+	ownerCounts        map[string]int
+	epoch              uint64
+	ownerEpochs        map[string]uint64
+	accountEpochs      map[string]uint64
+	convEpochs         map[string]uint64
+	cleanupPending     map[string]CleanupPermit
+	cleanupBlocked     map[string]*cleanupBlockEntry
+	cleanupBlockedList *list.List
+	cleanupGenerations map[string]uint64
 
+	busyMisses     int64
+	notFoundMisses int64
+	turnRotations  int64
+	ageRotations   int64
 	hits           int64
 	misses         int64
 	seeds          int64
@@ -347,24 +371,38 @@ type PrefixCache struct {
 	savedWireBytes int64
 }
 
+type cleanupBlockEntry struct {
+	key       string
+	blockedAt time.Time
+	elem      *list.Element
+}
+
 // NewPrefixCache 创建一个新的进程内纯内存前缀缓存实例。
 func NewPrefixCache() *PrefixCache {
 	sec := make([]byte, 32)
 	_, _ = rand.Read(sec)
 	return &PrefixCache{
-		secret:        sec,
-		maxEntries:    DefaultMaxEntries,
-		maxPerOwner:   DefaultMaxEntriesPerOwner,
-		idleTTL:       DefaultIdleTTL,
-		maxAge:        DefaultMaxAge,
-		maxTurns:      DefaultMaxTurnsPerConv,
-		now:           time.Now,
-		ll:            list.New(),
-		byKey:         make(map[string]*cursorEntry),
-		byConvID:      make(map[string]*cursorEntry),
-		ownerCounts:   make(map[string]int),
-		ownerEpochs:   make(map[string]uint64),
-		accountEpochs: make(map[string]uint64),
+		secret:             sec,
+		maxEntries:         DefaultMaxEntries,
+		maxPerOwner:        DefaultMaxEntriesPerOwner,
+		idleTTL:            DefaultIdleTTL,
+		maxAge:             DefaultMaxAge,
+		maxTurns:           DefaultMaxTurnsPerConv,
+		cleanupBlockTTL:    DefaultCleanupBlockTTL,
+		maxCleanupBlocked:  DefaultMaxCleanupBlocked,
+		now:                time.Now,
+		ll:                 list.New(),
+		byKey:              make(map[string]*cursorEntry),
+		byConvID:           make(map[string]*cursorEntry),
+		byAccountConv:      make(map[string]map[string]*cursorEntry),
+		ownerCounts:        make(map[string]int),
+		ownerEpochs:        make(map[string]uint64),
+		accountEpochs:      make(map[string]uint64),
+		convEpochs:         make(map[string]uint64),
+		cleanupPending:     make(map[string]CleanupPermit),
+		cleanupBlocked:     make(map[string]*cleanupBlockEntry),
+		cleanupBlockedList: list.New(),
+		cleanupGenerations: make(map[string]uint64),
 	}
 }
 
@@ -379,15 +417,35 @@ func (c *PrefixCache) hmacKey(owner, partition, prefixHash string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+func (c *PrefixCache) scopedKey(accountID, owner, partition, prefixHash string) string {
+	mac := hmac.New(sha256.New, c.secret)
+	mac.Write([]byte("robin2api-cache:v2:"))
+	mac.Write([]byte(accountID))
+	mac.Write([]byte{0})
+	mac.Write([]byte(owner))
+	mac.Write([]byte{':'})
+	mac.Write([]byte(partition))
+	mac.Write([]byte{':'})
+	mac.Write([]byte(prefixHash))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func validHandle(convID string, contBytes []byte) bool {
 	return convID != "" && len(convID) <= wire.MaxConversationIDLen &&
 		len(contBytes) > 0 && len(contBytes) <= wire.MaxContinuationBytes
 }
 
+func (c *PrefixCache) turnLimit(grace bool) int {
+	if grace {
+		return c.maxTurns + compactionGraceTurns
+	}
+	return c.maxTurns
+}
+
 func (c *PrefixCache) isExpiredLocked(e *cursorEntry, now time.Time) bool {
 	return now.Sub(e.lastUsedAt) > c.idleTTL ||
 		now.Sub(e.createdAt) > c.maxAge ||
-		e.turns >= c.maxTurns
+		e.turns >= c.turnLimit(e.grace)
 }
 
 func (c *PrefixCache) deleteEntryLocked(e *cursorEntry, countEviction bool) {
@@ -404,11 +462,357 @@ func (c *PrefixCache) deleteEntryLocked(e *cursorEntry, countEviction bool) {
 	if cur, ok := c.byConvID[e.convID]; ok && cur == e {
 		delete(c.byConvID, e.convID)
 	}
+	if entries, ok := c.byAccountConv[e.accountID]; ok {
+		if cur, exists := entries[e.convID]; exists && cur == e {
+			delete(entries, e.convID)
+		}
+		if len(entries) == 0 {
+			delete(c.byAccountConv, e.accountID)
+		}
+	}
 	if e.elem != nil {
 		c.ll.Remove(e.elem)
 		e.elem = nil
 	}
 	e.alive = false
+}
+
+// CleanupPermit is the atomically acquired cleanup permission for one
+// account-bound conversation. It is a short in-memory lock, never a network
+// operation lease.
+type CleanupPermit struct {
+	AccountID      string
+	ConversationID string
+	ListingVersion string
+	Generation     uint64
+}
+
+func cleanupKey(accountID, conversationID string) string {
+	return accountID + "\x00" + conversationID
+}
+
+// CleanupProtection is the account-bound, read-only protection view exposed to
+// the conversations service adapter. It never crosses the cache mutex for I/O.
+type CleanupProtection struct {
+	Leased         bool
+	UsableCursor   bool
+	Committing     bool
+	CleanupPending bool
+	Generation     uint64
+}
+
+func (p CleanupProtection) Protected() bool {
+	return p.Leased || p.UsableCursor || p.Committing || p.CleanupPending
+}
+
+func (c *PrefixCache) cleanupBlockLimit() int {
+	if c.maxCleanupBlocked > 0 {
+		return c.maxCleanupBlocked
+	}
+	return DefaultMaxCleanupBlocked
+}
+
+func (c *PrefixCache) cleanupBlockExpiry() time.Duration {
+	if c.cleanupBlockTTL > 0 {
+		return c.cleanupBlockTTL
+	}
+	return DefaultCleanupBlockTTL
+}
+
+func (c *PrefixCache) removeCleanupBlockedLocked(key string) {
+	e, ok := c.cleanupBlocked[key]
+	if !ok {
+		return
+	}
+	delete(c.cleanupBlocked, key)
+	if e.elem != nil && c.cleanupBlockedList != nil {
+		c.cleanupBlockedList.Remove(e.elem)
+		e.elem = nil
+	}
+}
+
+func (c *PrefixCache) hasActiveAccountConvLocked(cleanupKeyValue string) bool {
+	accID, convID, ok := strings.Cut(cleanupKeyValue, "\x00")
+	if !ok {
+		return false
+	}
+	entries := c.byAccountConv[accID]
+	if entries == nil {
+		return false
+	}
+	e, exists := entries[convID]
+	return exists && e != nil && e.alive
+}
+
+func (c *PrefixCache) pruneCleanupMetadataLocked(now time.Time) {
+	ttl := c.cleanupBlockExpiry()
+	limit := c.cleanupBlockLimit()
+	if c.cleanupBlockedList != nil {
+		for elem := c.cleanupBlockedList.Back(); elem != nil; {
+			prev := elem.Prev()
+			e := elem.Value.(*cleanupBlockEntry)
+			if now.Sub(e.blockedAt) >= ttl {
+				c.removeCleanupBlockedLocked(e.key)
+				if c.cleanupPending[e.key].ConversationID == "" && !c.hasActiveAccountConvLocked(e.key) {
+					delete(c.cleanupGenerations, e.key)
+					delete(c.convEpochs, e.key)
+				}
+			} else {
+				break
+			}
+			elem = prev
+		}
+		for len(c.cleanupBlocked) > limit {
+			back := c.cleanupBlockedList.Back()
+			if back == nil {
+				break
+			}
+			e := back.Value.(*cleanupBlockEntry)
+			c.removeCleanupBlockedLocked(e.key)
+			if c.cleanupPending[e.key].ConversationID == "" && !c.hasActiveAccountConvLocked(e.key) {
+				delete(c.cleanupGenerations, e.key)
+				delete(c.convEpochs, e.key)
+			}
+		}
+	}
+	metaLimit := limit * 2
+	if len(c.cleanupGenerations) > metaLimit {
+		for k := range c.cleanupGenerations {
+			if len(c.cleanupGenerations) <= limit {
+				break
+			}
+			if c.cleanupPending[k].ConversationID == "" && c.cleanupBlocked[k] == nil && !c.hasActiveAccountConvLocked(k) {
+				delete(c.cleanupGenerations, k)
+			}
+		}
+	}
+	if len(c.convEpochs) > metaLimit {
+		for k := range c.convEpochs {
+			if len(c.convEpochs) <= limit {
+				break
+			}
+			if c.cleanupPending[k].ConversationID == "" && c.cleanupBlocked[k] == nil && !c.hasActiveAccountConvLocked(k) {
+				delete(c.convEpochs, k)
+			}
+		}
+	}
+}
+
+func (c *PrefixCache) isCleanupBlockedLocked(key string, now time.Time) bool {
+	e, ok := c.cleanupBlocked[key]
+	if !ok {
+		return false
+	}
+	if now.Sub(e.blockedAt) >= c.cleanupBlockExpiry() {
+		c.removeCleanupBlockedLocked(key)
+		if c.cleanupPending[key].ConversationID == "" && !c.hasActiveAccountConvLocked(key) {
+			delete(c.cleanupGenerations, key)
+			delete(c.convEpochs, key)
+		}
+		return false
+	}
+	return true
+}
+
+func (c *PrefixCache) markCleanupBlockedLocked(key string, now time.Time) {
+	if c.cleanupBlocked == nil {
+		c.cleanupBlocked = make(map[string]*cleanupBlockEntry)
+	}
+	if c.cleanupBlockedList == nil {
+		c.cleanupBlockedList = list.New()
+	}
+	if e, ok := c.cleanupBlocked[key]; ok {
+		e.blockedAt = now
+		c.cleanupBlockedList.MoveToFront(e.elem)
+	} else {
+		e := &cleanupBlockEntry{key: key, blockedAt: now}
+		e.elem = c.cleanupBlockedList.PushFront(e)
+		c.cleanupBlocked[key] = e
+	}
+	c.pruneCleanupMetadataLocked(now)
+}
+
+func (c *PrefixCache) cleanupProtectedLocked(accountID, conversationID string) bool {
+	key := cleanupKey(accountID, conversationID)
+	now := c.now()
+	if c.cleanupPending[key].ConversationID != "" || c.isCleanupBlockedLocked(key, now) {
+		return true
+	}
+	entry, ok := c.byAccountConv[accountID][conversationID]
+	if !ok || entry == nil || !entry.alive {
+		return false
+	}
+	return entry.leased || !c.isExpiredLocked(entry, now)
+}
+
+// InspectCleanupProtection returns a metadata-only snapshot for one
+// AccountID+ConversationID. The lock is held briefly and no entry is mutated.
+func (c *PrefixCache) InspectCleanupProtection(accountID, conversationID string) CleanupProtection {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := cleanupKey(accountID, conversationID)
+	now := c.now()
+	pending := c.cleanupPending[key].ConversationID != "" || c.isCleanupBlockedLocked(key, now)
+	generation := c.cleanupGenerations[key]
+	entries := c.byAccountConv[accountID]
+	if entries == nil {
+		return CleanupProtection{CleanupPending: pending, Generation: generation}
+	}
+	entry, ok := entries[conversationID]
+	if !ok || entry == nil {
+		return CleanupProtection{CleanupPending: pending, Generation: generation}
+	}
+	if !entry.alive {
+		return CleanupProtection{CleanupPending: pending, Generation: generation}
+	}
+	leased := entry.leased
+	return CleanupProtection{
+		Leased:         leased,
+		UsableCursor:   !leased && !c.isExpiredLocked(entry, now),
+		Committing:     leased && !entry.alive,
+		CleanupPending: pending,
+		Generation:     generation,
+	}
+}
+
+// AcquireCleanup atomically sets cleanup_pending for one account-bound
+// conversation. It rejects active leases, usable cursors and concurrent
+// cleanup permits, and makes lease/seed/commit fail closed until released.
+func (c *PrefixCache) AcquireCleanup(permit CleanupPermit) (CleanupPermit, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if permit.AccountID == "" || permit.ConversationID == "" || permit.ListingVersion == "" {
+		return CleanupPermit{}, false
+	}
+	if c.cleanupProtectedLocked(permit.AccountID, permit.ConversationID) {
+		return CleanupPermit{}, false
+	}
+	key := cleanupKey(permit.AccountID, permit.ConversationID)
+	generation := c.cleanupGenerations[key] + 1
+	c.cleanupGenerations[key] = generation
+	permit.Generation = generation
+	c.cleanupPending[key] = permit
+	return permit, true
+}
+
+// ConfirmCleanup is called only after an authoritative confirmed or
+// already-absent result. It invalidates the account-bound cursor, advances the
+// generation and epoch, and keeps the conversation protected so a late lease
+// commit cannot resurrect it.
+func (c *PrefixCache) ConfirmCleanup(permit CleanupPermit) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := cleanupKey(permit.AccountID, permit.ConversationID)
+	held, ok := c.cleanupPending[key]
+	if !ok || held.Generation != permit.Generation {
+		return false
+	}
+	c.genEvictLocked(permit.AccountID, permit.ConversationID, true)
+	c.cleanupGenerations[key]++
+	c.convEpochs[key]++
+	delete(c.cleanupPending, key)
+	c.markCleanupBlockedLocked(key, c.now())
+	return true
+}
+
+// ReleaseCleanup drops a cleanup permission. keepProtected is used for
+// dispatched-but-unknown operations so late cursor writes and new cleanup stay
+// blocked until an authoritative result is obtained.
+func (c *PrefixCache) ReleaseCleanup(permit CleanupPermit, keepProtected bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := cleanupKey(permit.AccountID, permit.ConversationID)
+	held, ok := c.cleanupPending[key]
+	if !ok || held.Generation != permit.Generation {
+		return false
+	}
+	delete(c.cleanupPending, key)
+	if keepProtected {
+		c.cleanupGenerations[key]++
+		c.convEpochs[key]++
+		c.markCleanupBlockedLocked(key, c.now())
+	} else {
+		c.pruneCleanupMetadataLocked(c.now())
+	}
+	return true
+}
+
+// SaveTurnCursorForAccount 在账号隔离的前缀键和会话维度写入游标，并用该
+// (AccountID, ConversationID) 的清理许可/阻断状态做失败关闭校验。
+func (c *PrefixCache) SaveTurnCursorForAccount(owner, partition, accountID, convID, nextPrefixHash string, contBytes []byte, g Guard) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.guardValidLocked(g, owner, accountID) {
+		return false
+	}
+	if owner == "" || accountID == "" || convID == "" || nextPrefixHash == "" || !validHandle(convID, contBytes) {
+		return false
+	}
+	cleanupKeyValue := cleanupKey(accountID, convID)
+	now := c.now()
+	if c.cleanupPending[cleanupKeyValue].ConversationID != "" || c.isCleanupBlockedLocked(cleanupKeyValue, now) {
+		return false
+	}
+	key := c.scopedKey(accountID, owner, partition, convID+"\x00"+nextPrefixHash)
+	if prev, ok := c.byKey[key]; ok {
+		if prev.leased {
+			return false
+		}
+		c.deleteEntryLocked(prev, false)
+	}
+	c.purgeExpiredLocked(now)
+	for c.ownerCounts[owner] >= c.maxPerOwner {
+		if !c.evictOldestLocked(owner) {
+			return false
+		}
+	}
+	for len(c.byKey) >= c.maxEntries {
+		if !c.evictOldestLocked("") {
+			return false
+		}
+	}
+	e := &cursorEntry{
+		key:        key,
+		owner:      owner,
+		partition:  partition,
+		accountID:  accountID,
+		convID:     convID,
+		contBytes:  append([]byte(nil), contBytes...),
+		createdAt:  now,
+		lastUsedAt: now,
+		turns:      1,
+		alive:      true,
+	}
+	e.elem = c.ll.PushFront(e)
+	c.byKey[key] = e
+	if c.byAccountConv[accountID] == nil {
+		c.byAccountConv[accountID] = make(map[string]*cursorEntry)
+	}
+	c.byAccountConv[accountID][convID] = e
+	c.ownerCounts[owner]++
+	c.seeds++
+	return true
+}
+
+// AllowCleanupForTest clears the conservative post-confirm protection for a
+// synthetic test that explicitly wants to exercise a new lifecycle.
+func (c *PrefixCache) AllowCleanupForTest(accountID, conversationID string) {
+	c.mu.Lock()
+	c.removeCleanupBlockedLocked(cleanupKey(accountID, conversationID))
+	c.mu.Unlock()
+}
+
+func (c *PrefixCache) genEvictLocked(accountID, conversationID string, countEviction bool) {
+	for _, entries := range c.byKey {
+		if entries.accountID == accountID && entries.convID == conversationID {
+			c.deleteEntryLocked(entries, countEviction)
+		}
+	}
+	if entries, ok := c.byAccountConv[accountID]; ok {
+		if entry, exists := entries[conversationID]; exists {
+			c.deleteEntryLocked(entry, countEviction)
+		}
+	}
 }
 
 func (c *PrefixCache) purgeExpiredLocked(now time.Time) {
@@ -477,6 +881,27 @@ func (c *PrefixCache) LookupAccount(owner, partition, prefixHash string) string 
 
 // AcquireLease 非阻塞地尝试独占获取指定前缀的游标租约；并发分叉时直接未命中。
 func (c *PrefixCache) AcquireLease(owner, partition, prefixHash string, allowedAccounts map[string]bool) *Lease {
+	return c.acquireLease("", owner, partition, "", prefixHash, allowedAccounts)
+}
+
+// AcquireLeaseForKey 按账号隔离的前缀键获取租约；同一前缀键在多个账号下
+// 互不覆盖、互不串号。
+func (c *PrefixCache) AcquireLeaseForKey(owner, partition, accountID, prefixHash string) *Lease {
+	if accountID == "" {
+		return nil
+	}
+	return c.acquireLease(accountID, owner, partition, "", prefixHash, nil)
+}
+
+// AcquireLeaseForAccount 按账号隔离的前缀键和会话 ID 获取租约。
+func (c *PrefixCache) AcquireLeaseForAccount(owner, partition, accountID, convID, prefixHash string) *Lease {
+	if accountID == "" || convID == "" {
+		return nil
+	}
+	return c.acquireLease(accountID, owner, partition, convID, prefixHash, nil)
+}
+
+func (c *PrefixCache) acquireLease(accountID, owner, partition, convID, prefixHash string, allowedAccounts map[string]bool) *Lease {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if owner == "" || prefixHash == "" {
@@ -485,9 +910,52 @@ func (c *PrefixCache) AcquireLease(owner, partition, prefixHash string, allowedA
 	}
 	now := c.now()
 	c.purgeExpiredLocked(now)
-	key := c.hmacKey(owner, partition, prefixHash)
-	e, ok := c.byKey[key]
-	if !ok || e.leased {
+	var e *cursorEntry
+	if accountID != "" {
+		if entries := c.byAccountConv[accountID]; entries != nil {
+			if convID != "" {
+				e = entries[convID]
+				if e != nil {
+					expectedScoped := c.scopedKey(accountID, owner, partition, convID+"\x00"+prefixHash)
+					expectedLegacy := c.hmacKey(owner, partition, prefixHash)
+					if e.owner != owner || e.partition != partition || (e.key != expectedScoped && e.key != expectedLegacy) {
+						e = nil
+					}
+				}
+			} else {
+				expectedLegacy := c.hmacKey(owner, partition, prefixHash)
+				for _, candidate := range entries {
+					if candidate == nil || candidate.accountID != accountID || !candidate.alive || c.isExpiredLocked(candidate, now) {
+						continue
+					}
+					if candidate.owner != owner || candidate.partition != partition {
+						continue
+					}
+					expectedScoped := c.scopedKey(accountID, owner, partition, candidate.convID+"\x00"+prefixHash)
+					if candidate.key == expectedLegacy || candidate.key == expectedScoped {
+						e = candidate
+						break
+					}
+				}
+			}
+		}
+		if e == nil {
+			c.notFoundMisses++
+			c.misses++
+			return nil
+		}
+	} else {
+		key := c.hmacKey(owner, partition, prefixHash)
+		var ok bool
+		e, ok = c.byKey[key]
+		if !ok {
+			c.notFoundMisses++
+			c.misses++
+			return nil
+		}
+	}
+	if e.leased {
+		c.busyMisses++
 		c.misses++
 		return nil
 	}
@@ -500,11 +968,16 @@ func (c *PrefixCache) AcquireLease(owner, partition, prefixHash string, allowedA
 		c.misses++
 		return nil
 	}
+	if c.cleanupPending[cleanupKey(e.accountID, e.convID)].ConversationID != "" || c.isCleanupBlockedLocked(cleanupKey(e.accountID, e.convID), now) {
+		c.misses++
+		return nil
+	}
 	e.leased = true
 	e.generation++
 	c.hits++
 	return &Lease{
 		AccountID:  e.accountID,
+		scoped:     accountID != "",
 		ConvID:     e.convID,
 		ContBytes:  append([]byte(nil), e.contBytes...),
 		Turns:      e.turns,
@@ -523,6 +996,9 @@ func (c *PrefixCache) AcquireLease(owner, partition, prefixHash string, allowedA
 
 // Commit 在本轮干净结束后推进游标到新的前缀键。
 func (l *Lease) Commit(nextPrefixHash, nextConvID string, nextContBytes []byte, savedWireBytes int64) bool {
+	return l.CommitWithSize(nextPrefixHash, nextConvID, nextContBytes, savedWireBytes, 0)
+}
+func (l *Lease) CommitWithSize(nextPrefixHash, nextConvID string, nextContBytes []byte, savedWireBytes int64, promptBytes int) bool {
 	if l == nil {
 		return false
 	}
@@ -542,8 +1018,18 @@ func (l *Lease) Commit(nextPrefixHash, nextConvID string, nextContBytes []byte, 
 		return false
 	}
 	now := c.now()
+	if c.cleanupPending[cleanupKey(e.accountID, e.convID)].ConversationID != "" || c.isCleanupBlockedLocked(cleanupKey(e.accountID, e.convID), now) {
+		return false
+	}
 	nextTurns := e.turns + 1
-	if now.Sub(e.createdAt) > c.maxAge || nextTurns >= c.maxTurns {
+	e.grace = promptBytes >= CompactThreshold
+	limit := c.turnLimit(e.grace)
+	if now.Sub(e.createdAt) > c.maxAge || nextTurns >= limit {
+		if nextTurns >= limit {
+			c.turnRotations++
+		} else {
+			c.ageRotations++
+		}
 		c.deleteEntryLocked(e, true)
 		if savedWireBytes > 0 {
 			c.savedWireBytes += savedWireBytes
@@ -551,6 +1037,9 @@ func (l *Lease) Commit(nextPrefixHash, nextConvID string, nextContBytes []byte, 
 		return false
 	}
 	nextKey := c.hmacKey(l.owner, l.partition, nextPrefixHash)
+	if l.scoped {
+		nextKey = c.scopedKey(e.accountID, l.owner, l.partition, e.convID+"\x00"+nextPrefixHash)
+	}
 	if col, exists := c.byKey[nextKey]; exists && col != e {
 		c.deleteEntryLocked(col, true)
 	}
@@ -614,6 +1103,9 @@ func (c *PrefixCache) SaveTurnCursor(owner, partition, accountID, nextPrefixHash
 		c.deleteEntryLocked(prev, false)
 	}
 
+	if c.isCleanupBlockedLocked(cleanupKey(accountID, convID), now) || c.cleanupPending[cleanupKey(accountID, convID)].ConversationID != "" {
+		return false
+	}
 	for c.ownerCounts[owner] >= c.maxPerOwner {
 		if !c.evictOldestLocked(owner) {
 			return false
@@ -640,6 +1132,10 @@ func (c *PrefixCache) SaveTurnCursor(owner, partition, accountID, nextPrefixHash
 	e.elem = c.ll.PushFront(e)
 	c.byKey[key] = e
 	c.byConvID[convID] = e
+	if c.byAccountConv[accountID] == nil {
+		c.byAccountConv[accountID] = make(map[string]*cursorEntry)
+	}
+	c.byAccountConv[accountID][convID] = e
 	c.ownerCounts[owner]++
 	c.seeds++
 	return true
@@ -700,7 +1196,11 @@ func (c *PrefixCache) Clear() {
 	c.ll.Init()
 	c.byKey = make(map[string]*cursorEntry)
 	c.byConvID = make(map[string]*cursorEntry)
+	c.byAccountConv = make(map[string]map[string]*cursorEntry)
 	c.ownerCounts = make(map[string]int)
+	for key := range c.convEpochs {
+		c.convEpochs[key]++
+	}
 }
 
 // Snapshot 返回当前前缀缓存的统计快照。
@@ -718,6 +1218,10 @@ func (c *PrefixCache) Snapshot(enabled bool) StatsSnapshot {
 		Entries:        len(c.byKey),
 		MaxEntries:     c.maxEntries,
 		Leased:         leased,
+		BusyMisses:     c.busyMisses,
+		NotFoundMisses: c.notFoundMisses,
+		TurnRotations:  c.turnRotations,
+		AgeRotations:   c.ageRotations,
 		Hits:           c.hits,
 		Misses:         c.misses,
 		Seeds:          c.seeds,

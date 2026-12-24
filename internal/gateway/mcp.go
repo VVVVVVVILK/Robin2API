@@ -10,6 +10,7 @@ import (
 	"github.com/vilk/robin2api/internal/engine"
 	"github.com/vilk/robin2api/internal/media"
 	"github.com/vilk/robin2api/internal/toolproto"
+	"github.com/vilk/robin2api/internal/usage"
 )
 
 type jsonRPCRequest struct {
@@ -19,6 +20,8 @@ type jsonRPCRequest struct {
 	Params  json.RawMessage `json:"params,omitempty"`
 }
 
+const maxMCPBodyBytes = 4 * 1024 * 1024
+
 // handleMCP 处理 JSON-RPC 2.0 协议的 MCP 工具调用请求。
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -26,13 +29,24 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	keyRec, ok := s.authenticateBearer(r)
-	if !ok {
+	if !ok || keyRec.IsReadOnly() {
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "ROBIN_APIKEY_INVALID", "missing or invalid API key")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxMCPBodyBytes+1))
 	if err != nil {
 		writeMCPError(w, nil, -32700, "failed to read body")
+		return
+	}
+	if len(body) > maxMCPBodyBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      nil,
+			"error": map[string]any{
+				"code":    -32600,
+				"message": "request body exceeds 4 MiB limit",
+			},
+		})
 		return
 	}
 	var req jsonRPCRequest
@@ -148,11 +162,24 @@ func (s *Server) handleMCPToolCall(w http.ResponseWriter, r *http.Request, owner
 	switch params.Name {
 	case "robin_status":
 		accounts := s.Engine.Store.PublicAccounts()
+		enabledCount := 0
+		tierCounts := make(map[string]int)
+		for _, acc := range accounts {
+			if acc.Enabled {
+				enabledCount++
+				tier := acc.Subscription.ConfirmedTier()
+				if tier == "" {
+					tier = "unknown"
+				}
+				tierCounts[tier]++
+			}
+		}
 		summary, _ := json.MarshalIndent(map[string]any{
-			"accounts_total": len(accounts),
-			"accounts":       accounts,
-			"queue":          s.Engine.Queue.Snapshot(),
-			"prefix_cache":   s.Engine.PrefixCache.Snapshot(s.Engine.Store.Settings().PrefixCacheEnabled),
+			"accounts_total":   len(accounts),
+			"accounts_enabled": enabledCount,
+			"tiers":            tierCounts,
+			"queue":            s.Engine.Queue.Snapshot(),
+			"prefix_cache":     s.Engine.PrefixCache.Snapshot(s.Engine.Store.Settings().PrefixCacheEnabled),
 		}, "", "  ")
 		writeMCPToolText(w, req.ID, string(summary), false)
 		return
@@ -198,10 +225,18 @@ func (s *Server) handleMCPToolCall(w http.ResponseWriter, r *http.Request, owner
 			return
 		}
 		var imgs []*media.ImageInput
+		maxImages := s.Engine.Store.Settings().MaxRequestImages
+		if maxImages == 0 {
+			maxImages = media.MaxImagesHardLimit
+		}
 		if rawImgs, ok := params.Arguments["attachments"].([]any); ok {
 			for _, item := range rawImgs {
 				if im, ok := item.(map[string]any); ok {
 					if u, _ := im["url"].(string); u != "" {
+						if len(imgs) >= maxImages {
+							writeMCPToolText(w, req.ID, "Error: image count exceeds context window budget", true)
+							return
+						}
 						parsed, err := media.ParseImageReference(u)
 						if err != nil {
 							writeMCPToolText(w, req.ID, "Error: "+err.Error(), true)
@@ -223,22 +258,28 @@ func (s *Server) handleMCPToolCall(w http.ResponseWriter, r *http.Request, owner
 			writeMCPToolText(w, req.ID, "Error: "+err.Error(), true)
 			return
 		}
-		res, err := s.Engine.ExecuteTurn(r.Context(), engine.TurnRequest{
-			OwnerID:       ownerID,
-			Partition:     "mcp",
-			Model:         spec.ID,
-			ThinkingLevel: thinkLvl,
-			Messages:      msgs,
-			SystemPrompt:  sysPrompt,
-			FullPrompt:    fullPrompt,
-			Images:        imgs,
-			Policy:        pol,
-		})
+		usageStarted := s.nowFunc()
+		usageLogicalID := newLogicalRequestID()
+		turnReq := engine.TurnRequest{
+			OwnerID:                ownerID,
+			Partition:              "mcp",
+			Model:                  spec.ID,
+			ThinkingLevel:          thinkLvl,
+			Messages:               msgs,
+			SystemPrompt:           sysPrompt,
+			FullPrompt:             fullPrompt,
+			Images:                 imgs,
+			Policy:                 pol,
+			MarkGenerating:         s.markGenerating,
+			OnConversationObserved: s.conversationObserver(),
+		}
+		res, err := s.Engine.ExecuteTurn(r.Context(), turnReq)
 		if err != nil {
 			writeMCPToolText(w, req.ID, "Error: "+err.Error(), true)
 			return
 		}
 		s.recordTurnUsage("mcp", res)
+		s.recordTurnUsageV2(usage.OperationMCPAsk, turnReq, res, usageStarted, usageLogicalID)
 		writeMCPToolText(w, req.ID, res.Text, false)
 
 	case "robin_search":
@@ -254,29 +295,47 @@ func (s *Server) handleMCPToolCall(w http.ResponseWriter, r *http.Request, owner
 		}
 		msgs = append(msgs, cache.ChatMessage{Role: "user", Content: keyword})
 		pol, _ := toolproto.CompilePolicy(nil, "none")
-		sysPrompt, fullPrompt, _ := assembleTurnPrompt(msgs, pol, nil)
-		searchSpec, searchSuffix, _, _ := s.resolveRequestedModel("gemini-neon")
+		sysPrompt, fullPrompt, err := assembleTurnPrompt(msgs, pol, nil)
+		if err != nil {
+			writeMCPToolText(w, req.ID, "Error: "+err.Error(), true)
+			return
+		}
+		searchSpec, searchSuffix, validSearchModel, disabledSearchModel := s.resolveRequestedModel("gemini-neon")
+		if disabledSearchModel {
+			writeMCPToolText(w, req.ID, "Error: model is disabled in gateway rules: gemini-neon", true)
+			return
+		}
+		if !validSearchModel {
+			writeMCPToolText(w, req.ID, "Error: unsupported model: gemini-neon", true)
+			return
+		}
 		if eligErr := s.Engine.CheckModelEligibility(searchSpec.ID); eligErr != nil {
 			writeMCPToolText(w, req.ID, "Error: "+eligErr.Error(), true)
 			return
 		}
 		searchThink, _ := s.resolveEffectiveThinking(searchSpec, searchSuffix, nil, "")
-		res, err := s.Engine.ExecuteTurn(r.Context(), engine.TurnRequest{
-			OwnerID:       ownerID,
-			Partition:     "mcp",
-			Model:         searchSpec.ID,
-			ThinkingLevel: searchThink,
-			Messages:      msgs,
-			SystemPrompt:  sysPrompt,
-			FullPrompt:    fullPrompt,
-			Policy:        pol,
-			NativeSearch:  true,
-		})
+		usageStarted := s.nowFunc()
+		usageLogicalID := newLogicalRequestID()
+		turnReq := engine.TurnRequest{
+			OwnerID:                ownerID,
+			Partition:              "mcp",
+			Model:                  searchSpec.ID,
+			ThinkingLevel:          searchThink,
+			Messages:               msgs,
+			SystemPrompt:           sysPrompt,
+			FullPrompt:             fullPrompt,
+			Policy:                 pol,
+			NativeSearch:           true,
+			MarkGenerating:         s.markGenerating,
+			OnConversationObserved: s.conversationObserver(),
+		}
+		res, err := s.Engine.ExecuteTurn(r.Context(), turnReq)
 		if err != nil {
 			writeMCPToolText(w, req.ID, "Error: "+err.Error(), true)
 			return
 		}
 		s.recordTurnUsage("mcp", res)
+		s.recordTurnUsageV2(usage.OperationMCPSearch, turnReq, res, usageStarted, usageLogicalID)
 		writeMCPToolText(w, req.ID, res.Text, false)
 
 	default:

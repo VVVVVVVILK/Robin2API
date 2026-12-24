@@ -7,7 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -166,6 +169,32 @@ func TestGatewayEndToEndRoutesAdminAnthropicAndManualOAuth(t *testing.T) {
 	keyResp.Body.Close()
 	if !strings.HasPrefix(keyData.Plaintext, "vk-") || keyData.Key.Name != "默认密钥" {
 		t.Fatalf("unexpected api key: prefix=%q name=%q", keyData.Plaintext, keyData.Key.Name)
+	}
+
+	// Lists and the overview must stay metadata-only after the one-time issuance response.
+	for _, path := range []string{"/api/console/keys", "/api/console/overview"} {
+		resp := adminDo(http.MethodGet, path, nil)
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || bytes.Contains(raw, []byte(keyData.Plaintext)) {
+			t.Fatalf("response %s leaked an API key secret: status=%d body=%s", path, resp.StatusCode, raw)
+		}
+	}
+	// Revealing is an explicit POST and requires CSRF; new hash-only keys cannot be revealed later.
+	noCSRF, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/console/keys/"+keyData.Key.ID+"/reveal", bytes.NewReader([]byte("{}")))
+	for _, c := range cookies {
+		noCSRF.AddCookie(c)
+	}
+	noCSRFResp, err := http.DefaultClient.Do(noCSRF)
+	if err != nil || noCSRFResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("reveal without CSRF expected 403, err=%v resp=%v", err, noCSRFResp)
+	}
+	noCSRFResp.Body.Close()
+	revealResp := adminDo(http.MethodPost, "/api/console/keys/"+keyData.Key.ID+"/reveal", map[string]any{})
+	revealBody, _ := io.ReadAll(revealResp.Body)
+	revealResp.Body.Close()
+	if revealResp.StatusCode != http.StatusConflict || !bytes.Contains(revealBody, []byte("ROBIN_KEY_SECRET_UNAVAILABLE")) {
+		t.Fatalf("hash-only key reveal expected 409 unavailable, status=%d body=%s", revealResp.StatusCode, revealBody)
 	}
 
 	// Disable and re-enable key via PATCH
@@ -760,15 +789,14 @@ func TestModelEffortsStrictTierVisibilityAndWireFields(t *testing.T) {
 	}
 }
 
-func TestErrorsNeverLockModelsOrDowngradeTierAndPreconditionAutoTerms(t *testing.T) {
+func TestErrorsNeverLockModelsOrDowngradeTierAndPreconditionNeverAutoAcceptTerms(t *testing.T) {
 	// 场景状态机：
 	// "region_403"        -> 上游返回 HTTP 403 + Grpc-Message: unsupported location
-	// "precond_auto_ok"   -> 首次 ProcessQuery 返回 gRPC 9，AcceptMainTerms 成功后重试返回 200
+	// "precond_reject"    -> ProcessQuery 返回 gRPC 9（不写 rejected，返回 412，绝不自动确认）
 	// "precond_persist"   -> ProcessQuery 持续返回 gRPC 9（不写 rejected，返回 412）
 	// "refresh_503"       -> GetUserStatus 返回 503（不得降级已有 Pro 套餐）
 	// "ok"                -> 恢复正常返回 200
 	mode := "region_403"
-	var termsAccepted bool
 	var acceptCalls int
 
 	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -778,41 +806,16 @@ func TestErrorsNeverLockModelsOrDowngradeTierAndPreconditionAutoTerms(t *testing
 		case wire.RPCGetUsageInfo:
 			w.WriteHeader(http.StatusServiceUnavailable)
 		case wire.RPCGetTermsVersion:
-			if mode == "precond_auto_ok" {
-				w.Header().Set("Content-Type", "application/grpc")
-				w.Header().Set("Grpc-Status", "0")
-				f, _ := wire.FrameGRPC(wire.FieldVarint(1, 2))
-				_, _ = w.Write(f)
-				return
-			}
 			w.WriteHeader(http.StatusServiceUnavailable)
 		case wire.RPCAcceptTerms:
 			acceptCalls++
-			if mode == "precond_auto_ok" {
-				termsAccepted = true
-				w.Header().Set("Content-Type", "application/grpc")
-				w.Header().Set("Grpc-Status", "0")
-				f, _ := wire.FrameGRPC(nil)
-				_, _ = w.Write(f)
-				return
-			}
 			w.WriteHeader(http.StatusServiceUnavailable)
 		case wire.RPCProcessQuery:
 			switch mode {
 			case "region_403":
 				w.Header().Set("Grpc-Message", "User location is not supported for the API use.")
 				w.WriteHeader(http.StatusForbidden)
-			case "precond_auto_ok":
-				w.Header().Set("Content-Type", "application/grpc")
-				if !termsAccepted {
-					w.Header().Set("Grpc-Status", "9")
-					w.Header().Set("Grpc-Message", "terms not accepted")
-					w.WriteHeader(http.StatusOK)
-					return
-				}
-				w.Header().Set("Grpc-Status", "0")
-				_, _ = w.Write(buildTestRobinFrame("conv-terms-ok", "条款自动确认后恢复正常"))
-			case "precond_persist":
+			case "precond_reject", "precond_persist":
 				w.Header().Set("Content-Type", "application/grpc")
 				w.Header().Set("Grpc-Status", "9")
 				w.Header().Set("Grpc-Message", "terms required")
@@ -909,19 +912,25 @@ func TestErrorsNeverLockModelsOrDowngradeTierAndPreconditionAutoTerms(t *testing
 	assertProModelsIntact("after_dial_fail")
 	eng.RobinOrigin = mockUpstream.URL
 
-	// 2. 节点地区不受支持（HTTP 403）：返回清晰中文地区提示，不误报无套餐资格、不隐藏模型
+	// 2. 节点地区不受支持（HTTP 403）：返回清晰中文地区提示，不误报无套餐资格、不隐藏模型、不触发确认 RPC
 	mode = "region_403"
 	code, body = callNeon()
 	if code != http.StatusForbidden || !strings.Contains(body, "节点地区不受支持") || strings.Contains(body, "无 Pro") {
 		t.Fatalf("region 403 expected region Chinese error, got %d %s", code, body)
 	}
+	if acceptCalls != 0 {
+		t.Fatalf("region 403 must not call AcceptMainTerms, acceptCalls=%d", acceptCalls)
+	}
 	assertProModelsIntact("after_region_403")
 
-	// 3. 持续 gRPC 9（条款未确认且自动确认失败）：返回 412 中文提示，绝不写入 rejected、不隐藏模型
+	// 3. 持续 gRPC 9（条款未确认）：返回 412 中文提示，绝不自动确认、绝不写入 rejected、不隐藏模型
 	mode = "precond_persist"
 	code, body = callNeon()
 	if code != http.StatusPreconditionFailed || !strings.Contains(body, "服务条款未确认") {
 		t.Fatalf("precondition persist expected 412 terms error, got %d %s", code, body)
+	}
+	if acceptCalls != 0 {
+		t.Fatalf("ordinary inference must not auto-accept terms, acceptCalls=%d", acceptCalls)
 	}
 	assertProModelsIntact("after_precond_persist")
 
@@ -929,23 +938,393 @@ func TestErrorsNeverLockModelsOrDowngradeTierAndPreconditionAutoTerms(t *testing
 	_, _, _ = srv.refreshSingleAccount(t.Context(), "acc_pro_1", "pro@test.local")
 	assertProModelsIntact("after_refresh_503")
 
-	// 5. 条款未确认首次触发 gRPC 9 时自动静默确认条款并重试成功
-	mode = "precond_auto_ok"
-	termsAccepted = false
-	code, body = callNeon()
-	if code != http.StatusOK || !strings.Contains(body, "条款自动确认后恢复正常") || acceptCalls != 1 {
-		t.Fatalf("expected auto AcceptMainTerms recovery to succeed, got code=%d acceptCalls=%d body=%s", code, acceptCalls, body)
-	}
-	assertProModelsIntact("after_precond_auto_ok")
-
-	// 6. 恢复正常网络后直接调用成功并清空 LastErrorCode
+	// 5. gRPC 9 即使上游后续已可成功，普通推理仍不得自动调用确认 RPC，需管理员明确操作
 	mode = "ok"
 	code, body = callNeon()
 	if code != http.StatusOK || !strings.Contains(body, "恢复后正常响应") {
 		t.Fatalf("expected 200 after recovery, got %d %s", code, body)
 	}
+	if acceptCalls != 0 {
+		t.Fatalf("acceptCalls must remain 0 throughout ordinary inference, got %d", acceptCalls)
+	}
 	accFinal, _ := st.GetAccount("acc_pro_1")
 	if accFinal.LastErrorCode != "" {
 		t.Fatalf("expected LastErrorCode cleared after recovery, got %q", accFinal.LastErrorCode)
+	}
+}
+
+func TestOAuthExplicitTermsChoiceAuditAndRepeatedCallback(t *testing.T) {
+	t.Setenv("ROBIN_OAUTH_CLIENT_ID", "test-oauth-client.apps.googleusercontent.com")
+	var (
+		mu          sync.Mutex
+		acceptCalls int
+	)
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "oauth-access",
+				"refresh_token": "oauth-refresh",
+				"expires_in":    3600,
+			})
+		case "/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"email":          "oauth@example.test",
+				"email_verified": true,
+				"sub":            "sub_oauth_1",
+				"name":           "OAuth User",
+			})
+		case wire.RPCGetTermsVersion:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			f, _ := wire.FrameGRPC(wire.FieldVarint(1, 1))
+			_, _ = w.Write(f)
+		case wire.RPCAcceptTerms:
+			mu.Lock()
+			acceptCalls++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			f, _ := wire.FrameGRPC(nil)
+			_, _ = w.Write(f)
+		case wire.RPCGetUserStatus:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			f, _ := wire.FrameGRPC(wire.FieldVarint(21, 2))
+			_, _ = w.Write(f)
+		case wire.RPCGetUsageInfo:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			f, _ := wire.FrameGRPC(nil)
+			_, _ = w.Write(f)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockUpstream.Close()
+
+	st, err := store.Open(t.TempDir(), "pass-oauth-12345")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	eng := engine.New(st, proxy.NewDialer(""))
+	eng.HTTPClient = mockUpstream.Client()
+	eng.RobinOrigin = mockUpstream.URL
+	eng.RPC.Origin = mockUpstream.URL
+	eng.TokenURL = mockUpstream.URL + "/token"
+	srv := NewServer(eng)
+	srv.UserInfoURL = mockUpstream.URL + "/userinfo"
+	defer srv.CloseFlows()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	loginResp, err := http.Post(ts.URL+"/api/console/auth/login", "application/json", strings.NewReader(`{"password":"pass-oauth-12345"}`))
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: err=%v resp=%v", err, loginResp)
+	}
+	var loginData struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.NewDecoder(loginResp.Body).Decode(&loginData)
+	cookies := loginResp.Cookies()
+	loginResp.Body.Close()
+
+	adminDo := func(method, path string, body any) *http.Response {
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, r)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", loginData.CSRFToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	begin := func(accept bool) (string, string) {
+		resp := adminDo(http.MethodPost, "/api/console/accounts/oauth/begin", map[string]any{"accept_terms": accept})
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("oauth begin failed %d: %s", resp.StatusCode, string(b))
+		}
+		var out struct {
+			FlowID           string `json:"flow_id"`
+			AuthorizationURL string `json:"authorization_url"`
+			RedirectURI      string `json:"redirect_uri"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		parsed, _ := url.Parse(out.AuthorizationURL)
+		return out.FlowID, out.RedirectURI + "/?state=" + url.QueryEscape(parsed.Query().Get("state")) + "&code=valid-code"
+	}
+
+	flowNoTerms, cbNoTerms := begin(false)
+	first := adminDo(http.MethodPost, "/api/console/accounts/oauth/"+flowNoTerms+"/callback", map[string]string{"callback_url": cbNoTerms})
+	firstRaw, _ := io.ReadAll(first.Body)
+	first.Body.Close()
+	if first.StatusCode != http.StatusOK {
+		t.Fatalf("callback without terms failed %d: %s", first.StatusCode, string(firstRaw))
+	}
+	mu.Lock()
+	if acceptCalls != 0 {
+		mu.Unlock()
+		t.Fatalf("unchecked OAuth must not call AcceptMainTerms, got %d", acceptCalls)
+	}
+	mu.Unlock()
+	var firstOut struct {
+		Account struct {
+			ID    string          `json:"id"`
+			Terms oauth.TermsInfo `json:"terms"`
+		} `json:"account"`
+	}
+	if err := json.Unmarshal(firstRaw, &firstOut); err != nil || firstOut.Account.ID == "" {
+		t.Fatalf("unexpected first callback body: %v %s", err, string(firstRaw))
+	}
+	repeat := adminDo(http.MethodPost, "/api/console/accounts/oauth/"+flowNoTerms+"/callback", map[string]any{"callback_url": cbNoTerms, "accept_terms": true})
+	repeatRaw, _ := io.ReadAll(repeat.Body)
+	repeat.Body.Close()
+	if repeat.StatusCode != http.StatusConflict || !strings.Contains(string(repeatRaw), "ROBIN_OAUTH_NOT_PENDING") {
+		t.Fatalf("repeated callback expected 409 ROBIN_OAUTH_NOT_PENDING, got %d %s", repeat.StatusCode, string(repeatRaw))
+	}
+	mu.Lock()
+	if acceptCalls != 0 {
+		mu.Unlock()
+		t.Fatalf("repeated callback must not call AcceptMainTerms, got %d", acceptCalls)
+	}
+	mu.Unlock()
+	if acc, _ := st.GetAccount(firstOut.Account.ID); acc.Terms.Status == "accepted" {
+		t.Fatalf("repeated callback changed terms to accepted: %+v", acc.Terms)
+	}
+
+	flowWithTerms, cbWithTerms := begin(true)
+	second := adminDo(http.MethodPost, "/api/console/accounts/oauth/"+flowWithTerms+"/callback", map[string]string{"callback_url": cbWithTerms})
+	secondRaw, _ := io.ReadAll(second.Body)
+	second.Body.Close()
+	if second.StatusCode != http.StatusOK {
+		t.Fatalf("checked OAuth callback failed %d: %s", second.StatusCode, string(secondRaw))
+	}
+	mu.Lock()
+	if acceptCalls != 1 {
+		mu.Unlock()
+		t.Fatalf("explicit checked OAuth must call AcceptMainTerms once, got %d", acceptCalls)
+	}
+	mu.Unlock()
+	var secondOut struct {
+		Account struct {
+			ID    string          `json:"id"`
+			Terms oauth.TermsInfo `json:"terms"`
+		} `json:"account"`
+	}
+	_ = json.Unmarshal(secondRaw, &secondOut)
+	acc, _ := st.GetAccount(secondOut.Account.ID)
+	if acc.Terms.Status != "accepted" || acc.Terms.Version != 1 || acc.Terms.AcceptedAt == "" {
+		t.Fatalf("explicit OAuth terms not persisted: %+v", acc.Terms)
+	}
+	foundAudit := false
+	for _, ev := range st.AuditEvents() {
+		if ev.Action == "account.reconnected" && ev.Detail == "version=1 operator=admin_oauth accepted_at="+acc.Terms.AcceptedAt {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected OAuth terms audit with version/operator/accepted_at, got %+v", st.AuditEvents())
+	}
+}
+
+func TestAdminTermsActionRecordsVersionOperatorAndFailsClosed(t *testing.T) {
+	var acceptCalls int
+	var acceptPathCalls int
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case wire.RPCGetTermsVersion:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			f, _ := wire.FrameGRPC(wire.FieldVarint(1, 3))
+			_, _ = w.Write(f)
+		case wire.RPCAcceptTerms:
+			acceptPathCalls++
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			f, _ := wire.FrameGRPC(nil)
+			_, _ = w.Write(f)
+		case wire.RPCProcessQuery:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "9")
+			w.Header().Set("Grpc-Message", "terms required")
+			_, _ = w.Write(nil)
+		default:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			f, _ := wire.FrameGRPC(nil)
+			_, _ = w.Write(f)
+		}
+	}))
+	defer mockUpstream.Close()
+
+	st, err := store.Open(t.TempDir(), "pass-terms-12345")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := st.UpsertAccount(&store.AccountRecord{
+		ID:           "acc_terms_1",
+		Email:        "terms@example.test",
+		Subject:      "sub_terms_1",
+		Enabled:      true,
+		AccessToken:  "terms-token",
+		RefreshToken: "terms-refresh",
+		ExpiresAt:    time.Now().Add(time.Hour).UnixMilli(),
+		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "pro"},
+		Terms:        oauth.TermsInfo{Status: "unknown"},
+	}); err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	eng := engine.New(st, proxy.NewDialer(""))
+	eng.HTTPClient = mockUpstream.Client()
+	eng.RobinOrigin = mockUpstream.URL
+	eng.RPC.Origin = mockUpstream.URL
+	srv := NewServer(eng)
+	defer srv.CloseFlows()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	loginResp, err := http.Post(ts.URL+"/api/console/auth/login", "application/json", strings.NewReader(`{"password":"pass-terms-12345"}`))
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: err=%v resp=%v", err, loginResp)
+	}
+	var loginData struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.NewDecoder(loginResp.Body).Decode(&loginData)
+	cookies := loginResp.Cookies()
+	loginResp.Body.Close()
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/console/accounts/acc_terms_1/terms", nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	req.Header.Set("X-CSRF-Token", loginData.CSRFToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST terms: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("admin terms expected 200, got %d %s", resp.StatusCode, string(b))
+	}
+	acc, _ := st.GetAccount("acc_terms_1")
+	if acc.Terms.Status != "accepted" || acc.Terms.Version != 3 || acc.Terms.AcceptedAt == "" {
+		t.Fatalf("terms metadata not recorded: %+v", acc.Terms)
+	}
+	if acceptPathCalls != 1 || acceptCalls != 0 {
+		t.Fatalf("expected explicit admin path to call AcceptTerms once, got acceptPathCalls=%d acceptCalls=%d", acceptPathCalls, acceptCalls)
+	}
+	found := false
+	for _, ev := range st.AuditEvents() {
+		if ev.Action == "account.terms.accepted" && ev.Target == "acc_terms_1" && strings.Contains(ev.Detail, "version=3 operator=admin_console accepted_at="+acc.Terms.AcceptedAt) {
+			found = true
+			break
+		}
+	}
+	if !found || !strings.Contains(string(raw), "ok") {
+		t.Fatalf("expected audit detail and ok response, audit=%+v body=%s", st.AuditEvents(), string(raw))
+	}
+}
+
+func TestAdminTermsEndpointReportsStorageFailureWithoutPublishing(t *testing.T) {
+	t.Setenv("ROBIN_OAUTH_CLIENT_ID", "test-oauth-client.apps.googleusercontent.com")
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case wire.RPCGetTermsVersion:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			f, _ := wire.FrameGRPC(wire.FieldVarint(1, 4))
+			_, _ = w.Write(f)
+		case wire.RPCAcceptTerms:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			f, _ := wire.FrameGRPC(nil)
+			_, _ = w.Write(f)
+		default:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			f, _ := wire.FrameGRPC(nil)
+			_, _ = w.Write(f)
+		}
+	}))
+	defer mockUpstream.Close()
+
+	st, err := store.Open(t.TempDir(), "pass-terms-fail")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := st.UpsertAccount(&store.AccountRecord{
+		ID:           "acc_terms_storage",
+		Email:        "terms-storage@example.test",
+		Subject:      "sub_terms_storage",
+		Enabled:      true,
+		AccessToken:  "terms-token",
+		RefreshToken: "terms-refresh",
+		ExpiresAt:    time.Now().Add(time.Hour).UnixMilli(),
+		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "pro"},
+		Terms:        oauth.TermsInfo{Status: "unknown"},
+	}); err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	eng := engine.New(st, proxy.NewDialer(""))
+	eng.HTTPClient = mockUpstream.Client()
+	eng.RobinOrigin = mockUpstream.URL
+	eng.RPC.Origin = mockUpstream.URL
+	eng.TokenURL = mockUpstream.URL + "/token"
+	srv := NewServer(eng)
+	defer srv.CloseFlows()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	loginResp, err := http.Post(ts.URL+"/api/console/auth/login", "application/json", strings.NewReader(`{"password":"pass-terms-fail"}`))
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: err=%v resp=%v", err, loginResp)
+	}
+	var loginData struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.NewDecoder(loginResp.Body).Decode(&loginData)
+	cookies := loginResp.Cookies()
+	loginResp.Body.Close()
+
+	if err := os.Mkdir(filepath.Join(st.DataDir(), "state.json"), 0o700); err != nil {
+		// state.json already exists; replace it with a directory so rename fails.
+		if removeErr := os.Remove(filepath.Join(st.DataDir(), "state.json")); removeErr != nil {
+			t.Fatalf("remove state.json: %v", removeErr)
+		}
+		if mkErr := os.Mkdir(filepath.Join(st.DataDir(), "state.json"), 0o700); mkErr != nil {
+			t.Fatalf("mkdir state.json: %v", mkErr)
+		}
+	}
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/console/accounts/acc_terms_storage/terms", nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	req.Header.Set("X-CSRF-Token", loginData.CSRFToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST terms: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(string(raw), "ROBIN_STORAGE_FAIL") {
+		t.Fatalf("expected 500 ROBIN_STORAGE_FAIL, got %d %s", resp.StatusCode, string(raw))
+	}
+	acc, _ := st.GetAccount("acc_terms_storage")
+	if acc.Terms.Status == "accepted" {
+		t.Fatalf("failed terms save must not publish terms: %+v", acc.Terms)
 	}
 }

@@ -59,6 +59,13 @@
   let csrfToken = '';
   let overview = null;
   let currentTab = 'overview';
+  window.api = api;
+  window.getCSRF = () => csrfToken;
+  window.refreshCSRF = syncCSRFToken;
+  window.showToast = showToast;
+  window.checkAuth = checkAuth;
+  window.switchTab = switchTab;
+  window.getOverview = () => overview;
   let selectedAccountId = null;
   let activeFlowId = null;
   let logTimer = null;
@@ -131,7 +138,8 @@
     const method = (opts.method || 'GET').toUpperCase();
     const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
     if (method !== 'GET' && method !== 'HEAD') {
-      if (!csrfToken && !path.startsWith('/api/console/auth/')) {
+      const isPublicAuth = path === '/api/console/auth/login' || path === '/api/console/auth/setup' || path === '/api/console/auth/status';
+      if (!csrfToken && !isPublicAuth) {
         await syncCSRFToken();
       }
       if (csrfToken) {
@@ -158,13 +166,16 @@
     return data;
   }
 
-  const VALID_TABS = new Set(['overview', 'accounts', 'models', 'keys', 'logs', 'settings']);
+  const VALID_TABS = new Set(['overview', 'accounts', 'models', 'keys', 'logs', 'settings', 'usage', 'quota', 'access', 'conversations', 'tasks']);
+  const DC_TABS = new Set(['usage', 'quota', 'access', 'conversations', 'tasks']);
 
   function switchTab(tab) {
     if (!VALID_TABS.has(tab)) tab = 'overview';
     currentTab = tab;
-    document.querySelectorAll('.tab-btn, .mb-tab').forEach((b) => {
-      b.classList.toggle('active', b.dataset.tab === tab);
+    document.querySelectorAll('.tab-btn, .mb-tab, .dc-extra-tab').forEach((b) => {
+      const on = b.dataset.tab === tab;
+      b.classList.toggle('active', on);
+      if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
     });
     document.querySelectorAll('.tab-panel').forEach((p) => {
       const active = p.id === 'tab-' + tab;
@@ -178,12 +189,14 @@
     window.scrollTo(0, 0);
     if (tab === 'logs') {
       refreshLogs();
+    } else if (DC_TABS.has(tab)) {
+      if (window.RobinDCPages) window.RobinDCPages.onShow(tab);
     } else {
       refreshOverview();
     }
   }
 
-  document.querySelectorAll('.tab-btn, .mb-tab').forEach((btn) => {
+  document.querySelectorAll('.tab-btn, .mb-tab, .dc-extra-tab').forEach((btn) => {
     btn.onclick = () => switchTab(btn.dataset.tab);
   });
   $('brandLink').onclick = (e) => { e.preventDefault(); switchTab('overview'); };
@@ -212,10 +225,12 @@
     $('appView').hidden = true;
     $('appView').style.display = 'none';
     $('tabBar').hidden = true;
+    if ($('dcTabBar')) $('dcTabBar').hidden = true;
     $('btnLogout').hidden = true;
     if ($('navUpdateBadge')) $('navUpdateBadge').hidden = true;
     if ($('mobileUpdateBanner')) $('mobileUpdateBanner').hidden = true;
     if ($('mobileBottomNav')) $('mobileBottomNav').hidden = true;
+    if ($('dcMobileExtraNav')) $('dcMobileExtraNav').hidden = true;
     $('setupBox').hidden = !needsSetup;
     $('loginBox').hidden = needsSetup;
     window.scrollTo(0, 0);
@@ -229,8 +244,10 @@
     $('appView').hidden = false;
     $('appView').style.display = 'flex';
     $('tabBar').hidden = false;
+    if ($('dcTabBar')) $('dcTabBar').hidden = false;
     $('btnLogout').hidden = false;
     if ($('mobileBottomNav')) $('mobileBottomNav').hidden = false;
+    if ($('dcMobileExtraNav')) $('dcMobileExtraNav').hidden = false;
     const hashTab = (window.location.hash || '').replace(/^#/, '');
     switchTab(VALID_TABS.has(hashTab) ? hashTab : 'overview');
     clearInterval(logTimer);
@@ -299,6 +316,7 @@
   async function refreshOverview() {
     try {
       overview = await api('/api/console/overview');
+      window.overview = overview;
       renderAll();
     } catch (err) {
       if (err.status === 401) { checkAuth(); return; }
@@ -669,13 +687,20 @@
     return map[t] || t.toUpperCase();
   }
 
+  function usageWindowLabel(row) {
+    const label = row && row.label ? String(row.label).trim() : '';
+    if (row && row.group_type === 1 && label === 'Current usage') return '5h额度';
+    if (row && row.group_type === 2 && label === 'Weekly limit') return '周额度';
+    return row ? row.label : '';
+  }
+
   function quotaSummary(q) {
     if (!q || q.status === 'unqueried') return '未探测';
     if (q.status === 'error') return '探测异常：' + (q.error_code || '失败');
     if (Array.isArray(q.usage_rows) && q.usage_rows.length > 0) {
       const row = q.usage_rows[0];
       const pct = typeof row.provider_percent === 'number' ? `已用 ${row.provider_percent.toFixed(1)}%` : '已同步';
-      return `${row.label || '用量'}：${pct}`;
+      return `${usageWindowLabel(row) || '用量'}：${pct}`;
     }
     if (typeof q.remaining_percent === 'number') return `剩余 ${q.remaining_percent.toFixed(1)}%`;
     return q.status;
@@ -710,7 +735,7 @@
         const resetText = row.provider_timestamp ? `重置时间：${formatLocalTime(row.provider_timestamp)}` : '';
         parts.push(`<div class="qm-row">
           <div class="qm-row-top">
-            <strong>${escapeHtml(row.label || '配额窗口')}</strong>
+            <strong>${escapeHtml(usageWindowLabel(row) || '配额窗口')}</strong>
             <strong>${rem !== null ? `剩余 ${rem.toFixed(1)}%（已用 ${(100 - rem).toFixed(1)}%）` : '已同步'}</strong>
           </div>
           <div class="acc-bar-track"><div class="acc-bar-fill ${rem !== null && rem < 20 ? 'warn' : ''}" style="width:${pctWidth}%"></div></div>
@@ -917,6 +942,9 @@
     $('panelTitle').textContent = selected.email || selected.id;
     $('panelSub').textContent = `编号：${selected.id} · 更新于 ${formatLocalTime(selected.updated_at)}`;
     $('panelTier').textContent = tierLabel(selected.subscription);
+    const sub = selected.subscription;
+    $('ultraWeightPanel').hidden = !(sub?.status === 'ok' && sub.source === 'official' && sub.rpc === 'GetUserStatus' && ['ultra','ultra_pro'].includes(sub.tier));
+    $('ultraWeight').value = String(selected.ultra_multiplier || 0);
     $('panelTerms').textContent = (selected.terms && selected.terms.status === 'accepted')
       ? `已确认（v${selected.terms.version || '-'}）`
       : (selected.terms?.status === 'pending' ? '待确认' : '未检测');
@@ -1176,17 +1204,23 @@
         <div class="key-meta">创建: ${escapeHtml(createdFmt)}</div>
         <div class="key-meta">最近使用: ${escapeHtml(lastUsedFmt)}</div>
         <div class="key-actions">
-          <button class="btn-mini-accent" data-copy-key="${escapeHtml(k.id)}" type="button">复制密钥</button>
+          ${k.kind === 'read_only' ? '' : `<button class="btn-mini-accent" data-copy-key="${escapeHtml(k.id)}" type="button">获取并复制密钥</button>`}
           <button class="btn-mini-outline" data-rename="${escapeHtml(k.id)}" type="button">改备注</button>
           <button class="btn-mini-outline" data-toggle="${escapeHtml(k.id)}" type="button">${k.revoked ? '重新启用' : '停用'}</button>
           <button class="btn-mini-badge" data-del="${escapeHtml(k.id)}" type="button">删除</button>
         </div>
       `;
-      el.querySelector('[data-copy-key]').onclick = () => {
-        if (k.secret) {
-          copyText(k.secret, '已复制密钥');
-        } else {
-          showToast('该旧密钥签发时未保存明文，请重新签发一把新密钥');
+      const copyBtn = el.querySelector('[data-copy-key]');
+      if (copyBtn) copyBtn.onclick = async () => {
+        if (!confirm('密钥将在当前设备显示并复制到剪贴板。请确认设备和环境可信，继续吗？')) return;
+        try {
+          const revealed = await api('/api/console/keys/' + encodeURIComponent(k.id) + '/reveal', { method: 'POST', body: '{}' });
+          if (!revealed.secret) throw new Error('服务端未返回密钥');
+          await copyText(revealed.secret, '已复制密钥，请妥善保管');
+        } catch (err) {
+          showToast(err.code === 'ROBIN_KEY_SECRET_UNAVAILABLE'
+            ? '该密钥仅在签发时显示一次；请停用旧密钥并签发新密钥'
+            : '无法获取密钥: ' + err.message);
         }
       };
       el.querySelector('[data-rename]').onclick = async () => {
@@ -1296,6 +1330,24 @@
       btn.disabled = false;
       btn.textContent = '刷新全部额度 ↻';
     }
+  };
+
+  $('ultraWeight').onchange = async (event) => {
+    const id = selectedAccountId;
+    if (!id) return;
+    const select = event.target;
+    const prev = (overview?.accounts || []).find(a => a.id === id)?.ultra_multiplier || 0;
+    select.disabled = true;
+    try {
+      await api('/api/console/accounts/' + encodeURIComponent(id), {
+        method: 'PATCH', body: JSON.stringify({ ultra_multiplier: Number(select.value) })
+      });
+      showToast('Ultra 用量档位已保存');
+      await refreshOverview();
+    } catch (err) {
+      if (selectedAccountId === id) select.value = String(prev);
+      showToast('请重新核对档位：' + err.message);
+    } finally { select.disabled = false; }
   };
 
   $('btnSaveLabel').onclick = async () => {

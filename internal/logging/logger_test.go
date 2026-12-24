@@ -31,7 +31,20 @@ func TestRingBufferLevelsAndSearch(t *testing.T) {
 	}
 
 	l.Clear()
-	if len(l.Query(10, "", "")) != 0 {
+	if len(l.Query(10, "", "")) != 0 || l.Stats().Total != 0 {
 		t.Fatal("Clear did not empty entries")
+	}
+
+	// Verify circular wrap-around preserves chronological order after Clear
+	l.Info("M1", "a")
+	l.Info("M2", "b")
+	l.Info("M3", "c")
+	l.Info("M4", "d")
+	wrapped := l.Query(10, "ALL", "")
+	if len(wrapped) != 3 || wrapped[0].Message != "b" || wrapped[1].Message != "c" || wrapped[2].Message != "d" {
+		t.Fatalf("unexpected wrapped ring contents: %+v", wrapped)
+	}
+	if l.Stats().Total != 3 {
+		t.Fatalf("expected total=3, got %d", l.Stats().Total)
 	}
 }

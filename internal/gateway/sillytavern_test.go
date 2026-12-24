@@ -167,11 +167,11 @@ func TestSillyTavernMeowssiahToolCallingKeepaliveAndRecovery(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", resp.StatusCode, string(bodyBytes))
 	}
-	if resp.Header.Get("X-Robin-Keepalive") != "1" {
-		t.Fatalf("expected X-Robin-Keepalive=1 header on slow non-stream turn, got %q", resp.Header.Get("X-Robin-Keepalive"))
+	if resp.Header.Get("X-Robin-Keepalive") != "" {
+		t.Fatalf("non-stream must not emit X-Robin-Keepalive, got %q", resp.Header.Get("X-Robin-Keepalive"))
 	}
-	if !strings.HasPrefix(string(bodyBytes), "\n") {
-		t.Fatalf("expected leading newline keepalive bytes, got %q", string(bodyBytes[:min(20, len(bodyBytes))]))
+	if strings.HasPrefix(string(bodyBytes), "\n") {
+		t.Fatalf("non-stream must not emit leading keepalive newline, got %q", string(bodyBytes[:min(20, len(bodyBytes))]))
 	}
 	if attempts.Load() != 2 {
 		t.Fatalf("expected 2 upstream attempts (1 recovery retry), got %d", attempts.Load())
@@ -449,16 +449,13 @@ func TestGatewayIdleTerminationWithoutCompletedOrEOFStreamingAndNonStreaming(t *
 		return resp, raw
 	}
 
-	// 1. OpenAI /v1/chat/completions 非流式（含前导 \n 保活心跳 + 完整 JSON）
+	// 1. OpenAI /v1/chat/completions 非流式（完整 JSON，默认不提前提交保活响应）
 	resp, raw := doPost("/v1/chat/completions", `{"model":"gemini-carbon","stream":false,"messages":[{"role":"user","content":"继续"}]}`)
-	if resp.Header.Get("X-Robin-Keepalive") != "1" {
-		t.Fatalf("chat non-stream expected X-Robin-Keepalive=1, got %q", resp.Header.Get("X-Robin-Keepalive"))
+	if resp.Header.Get("X-Robin-Keepalive") != "" {
+		t.Fatalf("chat non-stream must not emit X-Robin-Keepalive, got %q", resp.Header.Get("X-Robin-Keepalive"))
 	}
-	if !strings.Contains(resp.Header.Get("Cache-Control"), "no-transform") || resp.Header.Get("X-Accel-Buffering") != "no" {
-		t.Fatalf("chat non-stream expected no-transform & X-Accel-Buffering=no, got cc=%q xab=%q", resp.Header.Get("Cache-Control"), resp.Header.Get("X-Accel-Buffering"))
-	}
-	if !strings.HasPrefix(string(raw), "\n") {
-		t.Fatalf("chat non-stream expected leading keepalive newline, got %q", string(raw[:min(24, len(raw))]))
+	if strings.HasPrefix(string(raw), "\n") {
+		t.Fatalf("chat non-stream must not emit leading keepalive newline, got %q", string(raw[:min(24, len(raw))]))
 	}
 	var chatOut struct {
 		Choices []struct {
@@ -488,8 +485,8 @@ func TestGatewayIdleTerminationWithoutCompletedOrEOFStreamingAndNonStreaming(t *
 
 	// 3. OpenAI /v1/responses 非流式
 	resp, raw = doPost("/v1/responses", `{"model":"gemini-carbon","stream":false,"input":"继续"}`)
-	if resp.Header.Get("X-Robin-Keepalive") != "1" {
-		t.Fatalf("responses non-stream expected X-Robin-Keepalive=1")
+	if resp.Header.Get("X-Robin-Keepalive") != "" {
+		t.Fatalf("responses non-stream must not emit X-Robin-Keepalive, got %q", resp.Header.Get("X-Robin-Keepalive"))
 	}
 	var respOut struct {
 		Status     string `json:"status"`
@@ -514,8 +511,8 @@ func TestGatewayIdleTerminationWithoutCompletedOrEOFStreamingAndNonStreaming(t *
 
 	// 5. Anthropic /v1/messages 非流式
 	resp, raw = doPost("/v1/messages", `{"model":"gemini-carbon","stream":false,"max_tokens":1024,"messages":[{"role":"user","content":"继续"}]}`)
-	if resp.Header.Get("X-Robin-Keepalive") != "1" {
-		t.Fatalf("anthropic non-stream expected X-Robin-Keepalive=1")
+	if resp.Header.Get("X-Robin-Keepalive") != "" {
+		t.Fatalf("anthropic non-stream must not emit X-Robin-Keepalive, got %q", resp.Header.Get("X-Robin-Keepalive"))
 	}
 	var anthOut struct {
 		Type       string `json:"type"`
@@ -540,5 +537,103 @@ func TestGatewayIdleTerminationWithoutCompletedOrEOFStreamingAndNonStreaming(t *
 	anthSSE := string(raw)
 	if !strings.Contains(anthSSE, "event: content_block_delta") || !strings.Contains(anthSSE, `"stop_reason":"end_turn"`) || !strings.Contains(anthSSE, "event: message_stop") {
 		t.Fatalf("incomplete anthropic stream SSE: %s", anthSSE)
+	}
+}
+
+func TestNonStreamKeepaliveDoesNotOverrideLateUpstreamStatuses(t *testing.T) {
+	origDelay := keepaliveStartDelay
+	keepaliveStartDelay = 20 * time.Millisecond
+	t.Cleanup(func() { keepaliveStartDelay = origDelay })
+
+	for _, tc := range []struct {
+		name       string
+		upstream   int
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "chat-late-429", upstream: http.StatusTooManyRequests, wantStatus: http.StatusTooManyRequests, wantCode: "ROBIN_QUOTA_DEPLETED"},
+		{name: "responses-late-503", upstream: http.StatusServiceUnavailable, wantStatus: http.StatusServiceUnavailable, wantCode: "ROBIN_UPSTREAM_DOWN"},
+		{name: "anthropic-late-503", upstream: http.StatusServiceUnavailable, wantStatus: http.StatusServiceUnavailable, wantCode: "ROBIN_UPSTREAM_DOWN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			apiSrv, apiKey := setupMockGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != wire.RPCProcessQuery {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				time.Sleep(70 * time.Millisecond)
+				w.Header().Set("Grpc-Message", "late upstream failure")
+				w.WriteHeader(tc.upstream)
+			})
+			path := "/v1/chat/completions"
+			rawReq := []byte(`{"model":"gemini-neon","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+			if tc.name == "responses-late-503" {
+				path = "/v1/responses"
+				rawReq = []byte(`{"model":"gemini-neon","stream":false,"input":"hi"}`)
+			} else if tc.name == "anthropic-late-503" {
+				path = "/v1/messages"
+				rawReq = []byte(`{"model":"gemini-neon","stream":false,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+			}
+			req, err := http.NewRequest(http.MethodPost, apiSrv.URL+path, bytes.NewReader(rawReq))
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("POST %s: %v", path, err)
+			}
+			defer resp.Body.Close()
+			raw, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("expected real late status %d on %s, got %d body=%s", tc.wantStatus, path, resp.StatusCode, string(raw))
+			}
+			if resp.Header.Get("X-Robin-Keepalive") != "" {
+				t.Fatalf("non-stream error must not include keepalive header, got %q", resp.Header.Get("X-Robin-Keepalive"))
+			}
+			if !strings.Contains(string(raw), tc.wantCode) {
+				t.Fatalf("expected error code %s, got %s", tc.wantCode, string(raw))
+			}
+		})
+	}
+}
+
+func TestNonStreamResponseWaitsBeforeFirstHeartbeatAndKeepsRetryAfterMapping(t *testing.T) {
+	origDelay := keepaliveStartDelay
+	keepaliveStartDelay = 35 * time.Millisecond
+	t.Cleanup(func() { keepaliveStartDelay = origDelay })
+
+	apiSrv, apiKey := setupMockGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != wire.RPCProcessQuery {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		time.Sleep(80 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Grpc-Status", "0")
+		_, _ = w.Write(buildTestRobinFrame("conv-before-heartbeat", "首心跳前已完成"))
+	})
+	req, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gemini-neon","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST chat: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Robin-Keepalive") != "" || strings.HasPrefix(string(raw), "\n") || !strings.Contains(string(raw), "首心跳前已完成") {
+		t.Fatalf("expected clean non-stream success before heartbeat window, status=%d keepalive=%q body=%s", resp.StatusCode, resp.Header.Get("X-Robin-Keepalive"), string(raw))
+	}
+
+	kw, stop := newNonstreamKeepalive(httptest.NewRecorder())
+	defer stop()
+	if kw.Committed() {
+		t.Fatal("default non-stream keepalive must never commit early")
+	}
+	kw.WriteHeader(http.StatusTooManyRequests)
+	if kw.Committed() {
+		t.Fatal("writing an error status must not be treated as early 200 keepalive commit")
 	}
 }

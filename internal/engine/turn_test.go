@@ -2,9 +2,12 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -598,5 +601,345 @@ func TestEngineOmitsTemporaryChatField31AndDeletesOneShotConversation(t *testing
 	time.Sleep(120 * time.Millisecond)
 	if deleteCount.Load() != 1 {
 		t.Fatalf("prefix-cached conversation must NOT be deleted, deleteCount=%d", deleteCount.Load())
+	}
+}
+
+func TestExecuteTurnNeverAutoAcceptsTermsOnPreconditionOrRegion(t *testing.T) {
+	var (
+		acceptCalls  atomic.Int32
+		processCalls atomic.Int32
+	)
+	mode := atomic.Int32{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case wire.RPCAcceptTerms:
+			acceptCalls.Add(1)
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			_, _ = w.Write(nil)
+		case wire.RPCGetTermsVersion:
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			f, _ := wire.FrameGRPC(wire.FieldVarint(1, 2))
+			_, _ = w.Write(f)
+		case wire.RPCProcessQuery:
+			processCalls.Add(1)
+			switch mode.Load() {
+			case 0:
+				w.Header().Set("Content-Type", "application/grpc")
+				w.Header().Set("Grpc-Status", "9")
+				w.Header().Set("Grpc-Message", "terms required")
+			case 1:
+				w.Header().Set("Grpc-Message", "User location is not supported for the API use.")
+				w.WriteHeader(http.StatusForbidden)
+			default:
+				w.Header().Set("Content-Type", "application/grpc")
+				w.Header().Set("Grpc-Status", "0")
+				_, _ = w.Write(buildMockRobinResponse("conv-terms-ok", "条款已确认后正常响应", "Gemini Neon", 3, true))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), "pass-engine-terms")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := st.UpsertAccount(&store.AccountRecord{
+		ID:           "acc_engine_terms",
+		Email:        "engine@example.test",
+		Subject:      "sub_engine_terms",
+		Enabled:      true,
+		AccessToken:  "valid-token",
+		RefreshToken: "valid-refresh",
+		ExpiresAt:    time.Now().Add(time.Hour).UnixMilli(),
+		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "pro"},
+		Terms:        oauth.TermsInfo{Status: "unknown"},
+	}); err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	eng := New(st, proxy.NewDialer(""))
+	eng.HTTPClient = srv.Client()
+	eng.RobinOrigin = srv.URL
+	eng.RPC.Origin = srv.URL
+
+	mode.Store(0)
+	_, err = eng.ExecuteTurn(context.Background(), TurnRequest{
+		OwnerID:    "key_engine_terms",
+		Partition:  "chat",
+		Model:      "gemini-neon",
+		Messages:   []cache.ChatMessage{{Role: "user", Content: "hi"}},
+		FullPrompt: "[Conversation]\n[User]\nhi",
+	})
+	te, ok := err.(*TurnError)
+	if !ok || te.Status != 412 || te.Code != "ROBIN_UPSTREAM_PRECONDITION" || !te.PreconditionFail {
+		t.Fatalf("gRPC 9 expected 412 ROBIN_UPSTREAM_PRECONDITION, got %#v", err)
+	}
+	if acceptCalls.Load() != 0 {
+		t.Fatalf("ordinary ExecuteTurn must not call AcceptMainTerms, got %d", acceptCalls.Load())
+	}
+
+	mode.Store(1)
+	_, err = eng.ExecuteTurn(context.Background(), TurnRequest{
+		OwnerID:    "key_engine_terms",
+		Partition:  "chat",
+		Model:      "gemini-neon",
+		Messages:   []cache.ChatMessage{{Role: "user", Content: "hi"}},
+		FullPrompt: "[Conversation]\n[User]\nhi",
+	})
+	te, ok = err.(*TurnError)
+	if !ok || te.Status != 403 || te.Code != "ROBIN_UPSTREAM_FORBIDDEN" || te.PreconditionFail {
+		t.Fatalf("region restriction expected 403 ROBIN_UPSTREAM_FORBIDDEN, got %#v", err)
+	}
+	if acceptCalls.Load() != 0 {
+		t.Fatalf("region restriction must not call AcceptMainTerms, got %d", acceptCalls.Load())
+	}
+	if processCalls.Load() != 2 {
+		t.Fatalf("expected exactly two ProcessQuery calls, got %d", processCalls.Load())
+	}
+
+	mode.Store(2)
+	res, err := eng.ExecuteTurn(context.Background(), TurnRequest{
+		OwnerID:    "key_engine_terms",
+		Partition:  "chat",
+		Model:      "gemini-neon",
+		Messages:   []cache.ChatMessage{{Role: "user", Content: "hi"}},
+		FullPrompt: "[Conversation]\n[User]\nhi",
+	})
+	if err != nil || res.Text != "条款已确认后正常响应" {
+		t.Fatalf("accepted/compatible path expected normal success, res=%+v err=%v", res, err)
+	}
+	if acceptCalls.Load() != 0 {
+		t.Fatalf("normal execution must not call AcceptMainTerms, got %d", acceptCalls.Load())
+	}
+}
+
+func TestEnsureValidAccessTokenReturnsErrorWhenRefreshSaveFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/token" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "new-access",
+			"refresh_token": "new-refresh",
+			"expires_in":    3600,
+		})
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir(), "pass-engine-refresh")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := st.UpsertAccount(&store.AccountRecord{
+		ID:           "acc_refresh_fail",
+		Email:        "refresh@example.test",
+		Subject:      "sub_refresh_fail",
+		Enabled:      true,
+		AccessToken:  "old-access",
+		RefreshToken: "old-refresh",
+		ExpiresAt:    time.Now().Add(-time.Minute).UnixMilli(),
+		Subscription: oauth.SubscriptionInfo{Source: "official", Status: "ok", Tier: "pro"},
+	}); err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	eng := New(st, proxy.NewDialer(""))
+	eng.HTTPClient = srv.Client()
+	eng.TokenURL = srv.URL + "/token"
+	dir := st.DataDir()
+	if err := os.WriteFile(filepath.Join(dir, "state.json.tmp.block"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("seed tmp: %v", err)
+	}
+	// Force the atomic rename target to fail by replacing state.json with a directory.
+	if err := os.Remove(filepath.Join(dir, "state.json")); err != nil {
+		t.Fatalf("remove state.json: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "state.json"), 0o700); err != nil {
+		t.Fatalf("mkdir state.json: %v", err)
+	}
+	token, err := eng.EnsureValidAccessToken(context.Background(), "acc_refresh_fail")
+	if err == nil || token != "" {
+		t.Fatalf("expected refresh save failure, token=%q err=%v", token, err)
+	}
+	te, ok := err.(*TurnError)
+	if !ok || te.Code != "ROBIN_STORAGE_FAIL" || te.Status != 500 {
+		t.Fatalf("expected ROBIN_STORAGE_FAIL/500, got %#v", err)
+	}
+	acc, _ := st.GetAccount("acc_refresh_fail")
+	if acc.AccessToken != "old-access" || acc.RefreshToken != "old-refresh" || acc.ExpiresAt < 0 || acc.ExpiresAt > time.Now().UnixMilli() {
+		t.Fatalf("failed refresh must not publish new tokens, got %+v", acc)
+	}
+	if acc.LastErrorCode != "" {
+		t.Fatalf("failed refresh must not publish last-error mutation, got %+v", acc)
+	}
+}
+
+func TestPersistAccountStateThrottlingAndImmediateRecovery(t *testing.T) {
+	st, err := store.Open(t.TempDir(), "pass-throttle")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := st.UpsertAccount(&store.AccountRecord{
+		ID:           "acc_thr",
+		Email:        "thr@example.test",
+		Subject:      "sub_thr",
+		Enabled:      true,
+		AccessToken:  "at",
+		RefreshToken: "rt",
+		Subscription: oauth.SubscriptionInfo{Source: "official", Status: "ok", Tier: "pro"},
+	}); err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+
+	writes := 0
+	st.SetWriteFailureForTest(func(path string, data []byte, perm os.FileMode) error {
+		writes++
+		return os.WriteFile(path, data, perm)
+	})
+	defer st.SetWriteFailureForTest(nil)
+
+	eng := New(st, proxy.NewDialer(""))
+	eng.AccountStatePersistInterval = 5 * time.Minute
+	eng.ErrorPersistInterval = 1 * time.Minute
+	spec, _ := CanonicalModel("gemini-neon")
+
+	// 1. 首次验证应落盘 1 次；连续重复验证在节流窗口内不再写盘。
+	eng.persistAccountSuccessThrottled("acc_thr", spec, true, nil)
+	if writes != 1 {
+		t.Fatalf("first verified persist writes=%d, want 1", writes)
+	}
+	for i := 0; i < 5; i++ {
+		eng.persistAccountSuccessThrottled("acc_thr", spec, true, nil)
+	}
+	if writes != 1 {
+		t.Fatalf("throttled verified persists should stay at 1 write, got %d", writes)
+	}
+
+	// 2. 相同错误码在窗口内节流，切换错误码立即落盘。
+	eng.persistAccountErrorThrottled("acc_thr", "ROBIN_QUOTA_DEPLETED", "gemini-neon")
+	eng.persistAccountErrorThrottled("acc_thr", "ROBIN_QUOTA_DEPLETED", "gemini-neon")
+	if writes != 2 {
+		t.Fatalf("duplicate error should throttle to 2 total writes, got %d", writes)
+	}
+	eng.persistAccountErrorThrottled("acc_thr", "ROBIN_UPSTREAM_DOWN", "gemini-neon")
+	if writes != 3 {
+		t.Fatalf("new error code should persist immediately (3 writes), got %d", writes)
+	}
+
+	// 3. 恢复成功后即使验证仍在窗口内，清空错误码必须立即落盘。
+	eng.persistAccountSuccessThrottled("acc_thr", spec, true, nil)
+	if writes != 4 {
+		t.Fatalf("error recovery must flush immediately (4 writes), got %d", writes)
+	}
+	acc, _ := st.GetAccount("acc_thr")
+	if acc.LastErrorCode != "" || acc.ModelStates[spec.ID].State != "verified" {
+		t.Fatalf("unexpected account state after recovery: %+v", acc)
+	}
+
+	// 4. 被动额度首次写入及剩余比例变化立即落盘，相同快照节流。
+	rem80 := 80.0
+	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+	pq1 := &oauth.QuotaInfo{Source: "official", Status: "ok", UpdatedAt: nowISO, RemainingPercent: &rem80, Budgets: []oauth.QuotaBudget{{SourcePath: "b1", RemainingPercent: &rem80}}}
+	eng.persistAccountSuccessThrottled("acc_thr", spec, true, pq1)
+	if writes != 5 {
+		t.Fatalf("first passive quota should persist (5 writes), got %d", writes)
+	}
+	eng.persistAccountSuccessThrottled("acc_thr", spec, true, pq1)
+	if writes != 5 {
+		t.Fatalf("unchanged passive quota should throttle (5 writes), got %d", writes)
+	}
+	rem70 := 70.0
+	pq2 := &oauth.QuotaInfo{Source: "official", Status: "ok", UpdatedAt: nowISO, RemainingPercent: &rem70, Budgets: []oauth.QuotaBudget{{SourcePath: "b1", RemainingPercent: &rem70}}}
+	eng.persistAccountSuccessThrottled("acc_thr", spec, true, pq2)
+	if writes != 6 {
+		t.Fatalf("changed passive quota should persist immediately (6 writes), got %d", writes)
+	}
+}
+
+func TestEnginePassiveQuotaCallbackAndStreamingFallbackConsistency(t *testing.T) {
+	// 1. OnPassiveQuota callback fires only when passive quota is actually persisted.
+	st, err := store.Open(t.TempDir(), "admin-pass")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := st.UpsertAccount(&store.AccountRecord{
+		ID:           "acc_pq",
+		Email:        "pq@example.test",
+		Subject:      "sub_pq",
+		Enabled:      true,
+		AccessToken:  "tok",
+		RefreshToken: "rt",
+		ExpiresAt:    time.Now().Add(time.Hour).UnixMilli(),
+		Subscription: oauth.SubscriptionInfo{Source: "official", RPC: "GetUserStatus", Status: "ok", Tier: "pro"},
+	}); err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	eng := New(st, proxy.NewDialer(""))
+	eng.AccountStatePersistInterval = 5 * time.Minute
+	var cbCount int
+	eng.OnPassiveQuota = func(accountID string, pq *oauth.QuotaInfo) {
+		if accountID == "acc_pq" && pq != nil {
+			cbCount++
+		}
+	}
+	spec, _ := CanonicalModel("gemini-neon")
+	rem80 := 80.0
+	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+	pq := &oauth.QuotaInfo{Source: "official", Status: "ok", UpdatedAt: nowISO, RemainingPercent: &rem80, Budgets: []oauth.QuotaBudget{{SourcePath: "b1", RemainingPercent: &rem80}}}
+	eng.persistAccountSuccessThrottled("acc_pq", spec, true, pq)
+	eng.persistAccountSuccessThrottled("acc_pq", spec, true, pq)
+	if cbCount != 1 {
+		t.Fatalf("expected OnPassiveQuota called once on throttled identical updates, got %d", cbCount)
+	}
+
+	// 2. Streaming XML fallback tool call does not leak into streamed prose and extracts cleanly at EOF.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Grpc-Status", "0")
+		_, _ = w.Write(buildMockRobinResponse(
+			"conv-xml-fb",
+			"Running check <tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"Gemini Neon",
+			3,
+			true,
+		))
+	}))
+	defer srv.Close()
+	eng.HTTPClient = srv.Client()
+	eng.RobinOrigin = srv.URL
+	eng.RPC.Origin = srv.URL
+	pol, err := toolproto.CompilePolicy([]toolproto.ToolDeclaration{
+		{Type: "function", Function: toolproto.FunctionSchema{Name: "read_file"}},
+	}, "auto")
+	if err != nil {
+		t.Fatalf("CompilePolicy: %v", err)
+	}
+	var streamed strings.Builder
+	res, turnErr := eng.ExecuteTurn(context.Background(), TurnRequest{
+		OwnerID:       "owner_1",
+		Partition:     "openai",
+		Model:         "gemini-neon",
+		ThinkingLevel: 1,
+		FullPrompt:    "check a.go",
+		Policy:        pol,
+		OnTextDelta: func(delta string) error {
+			streamed.WriteString(delta)
+			return nil
+		},
+	})
+	if turnErr != nil {
+		t.Fatalf("ExecuteTurn: %+v", turnErr)
+	}
+	if strings.Contains(streamed.String(), "<tool_call>") {
+		t.Fatalf("streamed prose leaked <tool_call>: %q", streamed.String())
+	}
+	if len(res.ToolCalls) != 1 || res.ToolCalls[0].Function.Name != "read_file" {
+		t.Fatalf("expected 1 fallback read_file tool call, got %+v", res.ToolCalls)
+	}
+	if !strings.HasPrefix(res.Text, streamed.String()) {
+		t.Fatalf("final text %q does not preserve streamed prefix %q", res.Text, streamed.String())
 	}
 }

@@ -241,3 +241,33 @@ func strconvItoa(v int) string {
 	}
 	return string(b[i:])
 }
+
+func TestRedactProxyURLAndActiveProxySummary(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"http://127.0.0.1:7890", "http://127.0.0.1:7890"},
+		{"http://alice:s3cr3t@127.0.0.1:7890", "http://alice:%2A%2A%2A@127.0.0.1:7890"},
+		{"socks5://tokenonly@127.0.0.1:1080", "socks5://%2A%2A%2A@127.0.0.1:1080"},
+		{"bob:pw@proxy.local:8080", "bob:%2A%2A%2A@proxy.local:8080"},
+	}
+	for _, tc := range cases {
+		got := RedactProxyURL(tc.in)
+		if strings.Contains(got, "s3cr3t") || strings.Contains(got, "tokenonly") || strings.Contains(got, ":pw@") {
+			t.Fatalf("RedactProxyURL(%q) leaked secret: %q", tc.in, got)
+		}
+		if got != tc.want {
+			t.Fatalf("RedactProxyURL(%q)=%q, want %q", tc.in, got, tc.want)
+		}
+	}
+	d := NewDialer("http://ops:topsecret@127.0.0.1:7890")
+	sum := d.ActiveProxySummary()
+	if strings.Contains(sum, "topsecret") {
+		t.Fatalf("ActiveProxySummary leaked password: %q", sum)
+	}
+	if !strings.Contains(sum, "127.0.0.1:7890") {
+		t.Fatalf("ActiveProxySummary missing host: %q", sum)
+	}
+}

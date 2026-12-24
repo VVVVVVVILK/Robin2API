@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -21,10 +22,10 @@ const (
 	DefaultMaxImages = 24
 	// MaxImagesHardLimit is the protocol ceiling for attachments per turn.
 	MaxImagesHardLimit = 256
-	// MaxSingleImageBytes caps a single image at 20 MiB.
-	MaxSingleImageBytes = 20 * 1024 * 1024
-	// MaxTotalImageBytes caps combined images per request at 64 MiB.
-	MaxTotalImageBytes = 64 * 1024 * 1024
+	// MaxSingleImageBytes caps a single image at 10 MiB to keep peak RSS bounded on 256 MiB containers.
+	MaxSingleImageBytes = 10 * 1024 * 1024
+	// MaxTotalImageBytes caps combined images per request at 24 MiB.
+	MaxTotalImageBytes = 24 * 1024 * 1024
 )
 
 // ImageInput holds either inline decoded image bytes or a remote URL awaiting download.
@@ -88,10 +89,26 @@ func ParseImageReference(raw string) (*ImageInput, error) {
 	}
 
 	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
 		return nil, errors.New("media: invalid remote image URL")
 	}
 	return &ImageInput{RemoteURL: u.String()}, nil
+}
+
+var nonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved
+	netip.MustParsePrefix("100::/64"),        // IPv6 Discard-Only
+	netip.MustParsePrefix("2001::/32"),       // Teredo
+	netip.MustParsePrefix("2001:2::/48"),     // IPv6 Benchmarking
+	netip.MustParsePrefix("2001:db8::/32"),   // IPv6 Documentation
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use
 }
 
 // IsPublicIP checks that ip is a globally routable unicast address (SSRF guard).
@@ -104,12 +121,16 @@ func IsPublicIP(ip net.IP) bool {
 		return false
 	}
 	if ip4 := ip.To4(); ip4 != nil {
-		// Reject CGNAT 100.64.0.0/10 and benchmark/doc ranges.
-		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-			return false
-		}
 		if ip4[0] == 0 || ip4[0] >= 224 {
 			return false
+		}
+	}
+	if addr, ok := netip.AddrFromSlice(ip); ok {
+		addr = addr.Unmap()
+		for _, pfx := range nonPublicPrefixes {
+			if pfx.Contains(addr) {
+				return false
+			}
 		}
 	}
 	return true
@@ -131,7 +152,7 @@ func DownloadRemoteImages(ctx context.Context, inputs []*ImageInput, timeout tim
 		usedBytes += len(img.Data)
 	}
 	if usedBytes > MaxTotalImageBytes {
-		return errors.New("media: total images exceed 64 MiB limit")
+		return fmt.Errorf("media: total images exceed %d MiB limit", MaxTotalImageBytes/(1024*1024))
 	}
 
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
@@ -162,8 +183,8 @@ func DownloadRemoteImages(ctx context.Context, inputs []*ImageInput, timeout tim
 				return errors.New("media: too many image redirects")
 			}
 			prev := via[len(via)-1].URL
-			if prev.Scheme == "https" && req.URL.Scheme != "https" {
-				return errors.New("media: blocked https-to-http redirect")
+			if req.URL.Scheme != "https" || (prev.Scheme == "https" && req.URL.Scheme != "https") {
+				return errors.New("media: blocked non-https image redirect")
 			}
 			if req.URL.User != nil {
 				return errors.New("media: redirect contains userinfo")

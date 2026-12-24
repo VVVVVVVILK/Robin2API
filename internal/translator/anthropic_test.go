@@ -1,6 +1,8 @@
 package translator
 
 import (
+	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 
@@ -76,6 +78,65 @@ func TestAnthropicStreamWriterFrames(t *testing.T) {
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("Anthropic SSE stream missing %q:\n%s", want, s)
+		}
+	}
+}
+
+func TestParseAnthropicDisableParallelAndTextDocuments(t *testing.T) {
+	b64 := base64.StdEncoding.EncodeToString([]byte("col1,col2\n1,2"))
+	raw := `{
+		"model": "claude-sonnet-4-5",
+		"tools": [{"name": "inspect", "input_schema": {"type": "object"}}],
+		"tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
+		"messages": [
+			{"role": "user", "content": [
+				{"type": "text", "text": "check files"},
+				{"type": "document", "title": "notes.txt", "source": {"type": "text", "media_type": "text/plain", "data": "USER_DOC_MARKER"}}
+			]},
+			{"role": "assistant", "content": [
+				{"type": "tool_use", "id": "toolu_doc1", "name": "inspect", "input": {}}
+			]},
+			{"role": "user", "content": [
+				{"type": "tool_result", "tool_use_id": "toolu_doc1", "content": [
+					{"type": "document", "source": {"type": "base64", "media_type": "text/csv", "data": "` + b64 + `"}}
+				]}
+			]}
+		]
+	}`
+	req, err := ParseAnthropicRequest([]byte(raw), 4)
+	if err != nil {
+		t.Fatalf("ParseAnthropicRequest failed: %v", err)
+	}
+	if !req.DisableParallelToolUse {
+		t.Fatal("expected DisableParallelToolUse=true")
+	}
+	if len(req.Messages) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(req.Messages))
+	}
+	if !strings.Contains(req.Messages[0].Content, "USER_DOC_MARKER") || !strings.Contains(req.Messages[0].Content, "notes.txt") {
+		t.Fatalf("user document missing: %q", req.Messages[0].Content)
+	}
+	if req.Messages[2].Role != "tool" || !strings.Contains(req.Messages[2].Content, "col1,col2") {
+		t.Fatalf("tool_result document missing: %+v", req.Messages[2])
+	}
+
+	// 不支持的二进制/PDF 与超限文档应明确返回 400 / 413。
+	badPDF := `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0x"}}]}]}`
+	if _, err := ParseAnthropicRequest([]byte(badPDF), 4); err == nil {
+		t.Fatal("expected PDF document rejected")
+	} else {
+		var pe *toolproto.ProtoError
+		if !errors.As(err, &pe) || pe.Status != 400 || pe.Code != "ROBIN_TOOL_OUTPUT_INVALID" {
+			t.Fatalf("unexpected PDF error: %#v", err)
+		}
+	}
+	overflow := `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"` + strings.Repeat("a", maxAnthropicTextDocBytes+1) + `"}}]}]}`
+	if _, err := ParseAnthropicRequest([]byte(overflow), 4); err == nil {
+		t.Fatal("expected oversize document rejected")
+	} else {
+		var pe *toolproto.ProtoError
+		if !errors.As(err, &pe) || pe.Status != 413 || pe.Code != "ROBIN_TOOL_FILE_OVERFLOW" {
+			t.Fatalf("unexpected overflow error: %#v", err)
 		}
 	}
 }

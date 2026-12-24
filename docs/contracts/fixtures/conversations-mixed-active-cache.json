@@ -1,0 +1,141 @@
+{
+  "synthetic": true,
+  "schema_version": 1,
+  "name": "mixed-origin-and-active-cache",
+  "tracking_since": "2026-12-01T00:00:00Z",
+  "accounts": [
+    {"account_id": "acc_demo_a", "subject": "sub_demo_a"},
+    {"account_id": "acc_demo_b", "subject": "sub_demo_b"}
+  ],
+  "preview": {
+    "preview_id": "prev_demo_001",
+    "mode": "gateway",
+    "account_ids": ["acc_demo_a", "acc_demo_b"],
+    "from": "2026-12-01T00:00:00+08:00",
+    "to": "2026-12-31T00:00:00+08:00",
+    "timezone": "Asia/Shanghai",
+    "created_at": "2026-12-22T04:00:00Z",
+    "expires_at": "2026-12-22T04:05:00Z",
+    "listing_version": "sha256:synthetic-preview",
+    "complete": true,
+    "delete_calls": 0
+  },
+  "items": [
+    {
+      "account_id": "acc_demo_a",
+      "conversation_id": "conv_gateway_idle",
+      "origin": "gateway",
+      "evidence": "gateway_created",
+      "last_activity_at": "2026-12-20T01:00:00Z",
+      "protection": {"generating": false, "leased": false, "usable_cursor": false, "committing": false, "cleanup_pending": false},
+      "expected_class": "candidate"
+    },
+    {
+      "account_id": "acc_demo_a",
+      "conversation_id": "conv_manual",
+      "origin": "manual",
+      "evidence": "none",
+      "last_activity_at": "2026-12-20T01:05:00Z",
+      "protection": {"generating": false, "leased": false, "usable_cursor": false, "committing": false, "cleanup_pending": false},
+      "expected_class": "excluded_origin"
+    },
+    {
+      "account_id": "acc_demo_a",
+      "conversation_id": "conv_unknown",
+      "origin": "unknown",
+      "evidence": "none",
+      "last_activity_at": "2026-12-20T01:10:00Z",
+      "protection": {"generating": false, "leased": false, "usable_cursor": false, "committing": false, "cleanup_pending": false},
+      "expected_class": "excluded_origin"
+    },
+    {
+      "account_id": "acc_demo_a",
+      "conversation_id": "conv_gateway_leased",
+      "origin": "gateway",
+      "evidence": "gateway_created",
+      "last_activity_at": "2026-12-20T01:15:00Z",
+      "protection": {"generating": false, "leased": true, "usable_cursor": true, "committing": false, "cleanup_pending": false},
+      "expected_class": "skipped_protected"
+    },
+    {
+      "account_id": "acc_demo_a",
+      "conversation_id": "conv_gateway_cursor",
+      "origin": "gateway",
+      "evidence": "gateway_created",
+      "last_activity_at": "2026-12-20T01:20:00Z",
+      "protection": {"generating": false, "leased": false, "usable_cursor": true, "committing": false, "cleanup_pending": false},
+      "expected_class": "skipped_protected"
+    },
+    {
+      "account_id": "acc_demo_a",
+      "conversation_id": "conv_gateway_committing",
+      "origin": "gateway",
+      "evidence": "gateway_created",
+      "last_activity_at": "2026-12-20T01:25:00Z",
+      "protection": {"generating": false, "leased": true, "usable_cursor": true, "committing": true, "cleanup_pending": false},
+      "expected_class": "skipped_protected"
+    },
+    {
+      "account_id": "acc_demo_a",
+      "conversation_id": "conv_gateway_generating",
+      "origin": "gateway",
+      "evidence": "gateway_created",
+      "last_activity_at": "2026-12-20T01:30:00Z",
+      "protection": {"generating": true, "leased": false, "usable_cursor": false, "committing": false, "cleanup_pending": false},
+      "expected_class": "skipped_protected"
+    },
+    {
+      "account_id": "acc_demo_a",
+      "conversation_id": "conv_same",
+      "origin": "gateway",
+      "evidence": "gateway_created",
+      "last_activity_at": "2026-12-20T01:35:00Z",
+      "protection": {"generating": false, "leased": false, "usable_cursor": false, "committing": false, "cleanup_pending": false},
+      "expected_class": "candidate"
+    },
+    {
+      "account_id": "acc_demo_b",
+      "conversation_id": "conv_same",
+      "origin": "gateway",
+      "evidence": "gateway_created",
+      "last_activity_at": "2026-12-20T01:40:00Z",
+      "protection": {"generating": false, "leased": false, "usable_cursor": false, "committing": false, "cleanup_pending": false},
+      "expected_class": "candidate"
+    },
+    {
+      "account_id": "acc_demo_b",
+      "conversation_id": "conv_unknown_time",
+      "origin": "gateway",
+      "evidence": "gateway_created",
+      "last_activity_at": null,
+      "protection": {"generating": false, "leased": false, "usable_cursor": false, "committing": false, "cleanup_pending": false},
+      "expected_class": "excluded_time_unknown"
+    }
+  ],
+  "expected_counts": {
+    "candidates": 3,
+    "protected": 4,
+    "excluded_origin": 2,
+    "excluded_time_unknown": 1,
+    "delete_calls": 0
+  },
+  "post_preview_item": {
+    "account_id": "acc_demo_a",
+    "conversation_id": "conv_new_after_preview",
+    "origin": "gateway",
+    "evidence": "gateway_created",
+    "last_activity_at": "2026-12-22T04:01:00Z",
+    "expected_in_old_batch": false
+  },
+  "all_mode": {
+    "enabled": false,
+    "reason_code": "GEMINI_WEB_HISTORY_API_UNAVAILABLE",
+    "server_status": 503,
+    "ui_disabled": true,
+    "official_urls": [
+      "https://myactivity.google.com/product/gemini",
+      "https://support.google.com/gemini/answer/13278892?hl=zh-Hans",
+      "https://gemini.google.com/sharing"
+    ]
+  }
+}

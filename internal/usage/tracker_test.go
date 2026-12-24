@@ -119,3 +119,36 @@ func TestMaskAccountLabel(t *testing.T) {
 		t.Fatalf("fallback ID expected, got %q", got)
 	}
 }
+
+func TestTrackerAsiaShanghaiDayBucketingAndResetMemory(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// 2026-12-23 17:30 UTC is 2026-12-24 01:30 Asia/Shanghai.
+	utcTime := time.Date(2026, 12, 23, 17, 30, 0, 0, time.UTC)
+	tr.nowFunc = func() time.Time { return utcTime }
+	if err := tr.RecordWithError(Record{Model: "gemini-neon", AccountLabel: "u1", Protocol: "openai", InputTokens: 10, OutputTokens: 5}); err != nil {
+		t.Fatalf("RecordWithError: %v", err)
+	}
+	rep := tr.Report(7)
+	if rep.Totals.Requests != 1 || len(rep.Daily) == 0 || rep.Daily[len(rep.Daily)-1].Date != "2026-12-24" {
+		t.Fatalf("expected Asia/Shanghai date 2026-12-24, got %+v", rep.Daily)
+	}
+
+	// ResetMemory clears in-memory state without calling writeAtomic.
+	writes := 0
+	tr.writeAtomic = func(path string, data []byte) error {
+		writes++
+		return nil
+	}
+	tr.ResetMemory()
+	if writes != 0 {
+		t.Fatalf("expected ResetMemory to avoid disk writes, got %d", writes)
+	}
+	after := tr.Report(7)
+	if after.Totals.Requests != 0 || after.Totals.AllTimeRequests != 0 {
+		t.Fatalf("expected zeroed memory report after ResetMemory, got %+v", after.Totals)
+	}
+}

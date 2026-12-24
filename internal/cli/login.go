@@ -207,7 +207,7 @@ func runLiveLogin(ctx context.Context, origin string, acceptTerms bool, stdin io
 	_ = json.NewDecoder(resp.Body).Decode(&loginRes)
 	var sessionCookie *http.Cookie
 	for _, c := range resp.Cookies() {
-		if c.Name == "robin_admin_session" {
+		if c.Name == "robin2api_console_sid" || c.Name == "robin_admin_session" {
 			sessionCookie = c
 			break
 		}

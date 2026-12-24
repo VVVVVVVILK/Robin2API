@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -23,8 +24,12 @@ import (
 )
 
 const (
-	adminCookieName = "robin2api_console_sid"
-	sessionTTL      = 24 * time.Hour
+	adminCookieName      = "robin2api_console_sid"
+	sessionTTL           = 24 * time.Hour
+	maxAdminSessions     = 64
+	adminLoginWindow     = 5 * time.Minute
+	adminLoginMaxFails   = 10
+	adminLoginMaxTracked = 256
 )
 
 type adminSession struct {
@@ -51,7 +56,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/console/auth/status", s.handleAdminAuthStatus)
 	mux.HandleFunc("/api/console/auth/setup", s.handleAdminSetup)
 	mux.HandleFunc("/api/console/auth/login", s.handleAdminLogin)
-	mux.HandleFunc("/api/console/auth/logout", s.handleAdminLogout)
+	mux.HandleFunc("/api/console/auth/logout", s.requireAdmin(s.handleAdminLogout))
 	mux.HandleFunc("/api/console/auth/password", s.requireAdmin(s.handleAdminPassword))
 
 	mux.HandleFunc("/api/console/overview", s.requireAdmin(s.handleAdminOverview))
@@ -93,8 +98,31 @@ func (s *Server) getSession(r *http.Request) (*adminSession, bool) {
 func (s *Server) issueSession(w http.ResponseWriter) *adminSession {
 	sid := randHex(24)
 	csrf := randHex(16)
-	sess := &adminSession{ID: sid, CSRFToken: csrf, ExpiresAt: time.Now().Add(sessionTTL)}
+	now := time.Now()
+	sess := &adminSession{ID: sid, CSRFToken: csrf, ExpiresAt: now.Add(sessionTTL)}
 	s.sessionMu.Lock()
+	if s.sessions == nil {
+		s.sessions = make(map[string]*adminSession)
+	}
+	for k, existing := range s.sessions {
+		if existing == nil || now.After(existing.ExpiresAt) {
+			delete(s.sessions, k)
+		}
+	}
+	for len(s.sessions) >= maxAdminSessions {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, existing := range s.sessions {
+			if oldestKey == "" || existing.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = existing.ExpiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.sessions, oldestKey)
+	}
 	s.sessions[sid] = sess
 	s.sessionMu.Unlock()
 	http.SetCookie(w, &http.Cookie{
@@ -173,6 +201,87 @@ func (s *Server) handleAdminSetup(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func clientIPForRateLimit(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err == nil && strings.TrimSpace(host) != "" {
+		return strings.TrimSpace(host)
+	}
+	return strings.TrimSpace(remoteAddr)
+}
+
+func (s *Server) pruneLoginFailsLocked(ip string, now time.Time) []time.Time {
+	cutoff := now.Add(-adminLoginWindow)
+	entries := s.loginFails[ip]
+	kept := entries[:0]
+	for _, ts := range entries {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.loginFails, ip)
+		return nil
+	}
+	s.loginFails[ip] = kept
+	return kept
+}
+
+func (s *Server) checkLoginRateLimit(ip string, now time.Time) int {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginFails == nil {
+		return 0
+	}
+	kept := s.pruneLoginFailsLocked(ip, now)
+	if len(kept) < adminLoginMaxFails {
+		return 0
+	}
+	wait := kept[0].Add(adminLoginWindow).Sub(now)
+	if wait <= 0 {
+		return 1
+	}
+	secs := int(wait.Seconds())
+	if wait%time.Second != 0 {
+		secs++
+	}
+	if secs < 1 {
+		secs = 1
+	}
+	return secs
+}
+
+func (s *Server) recordLoginFailure(ip string, now time.Time) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginFails == nil {
+		s.loginFails = make(map[string][]time.Time)
+	}
+	if len(s.loginFails) >= adminLoginMaxTracked {
+		cutoff := now.Add(-adminLoginWindow)
+		for k, list := range s.loginFails {
+			if len(list) == 0 || !list[len(list)-1].After(cutoff) {
+				delete(s.loginFails, k)
+			}
+		}
+		if len(s.loginFails) >= adminLoginMaxTracked {
+			for k := range s.loginFails {
+				if k != ip {
+					delete(s.loginFails, k)
+					break
+				}
+			}
+		}
+	}
+	kept := s.pruneLoginFailsLocked(ip, now)
+	s.loginFails[ip] = append(kept, now)
+}
+
+func (s *Server) clearLoginFailures(ip string) {
+	s.loginMu.Lock()
+	delete(s.loginFails, ip)
+	s.loginMu.Unlock()
+}
+
 func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
@@ -180,6 +289,13 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Engine.Store.NeedsSetup() {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": "ROBIN_INIT_REQUIRED", "message": "请先设置初始管理员密码"}})
+		return
+	}
+	ip := clientIPForRateLimit(r.RemoteAddr)
+	now := time.Now()
+	if retrySec := s.checkLoginRateLimit(ip, now); retrySec > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{"code": "ROBIN_LOGIN_RATE_LIMITED", "message": "登录失败次数过多，请稍后重试"}})
 		return
 	}
 	var body struct {
@@ -190,10 +306,12 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.Engine.Store.VerifyAdminPassword(body.Password) {
+		s.recordLoginFailure(ip, now)
 		s.logWarn("Admin", "管理台登录失败：密码错误 (remote=%s)", r.RemoteAddr)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{"code": "ROBIN_SECRET_MISMATCH", "message": "管理员密码错误"}})
 		return
 	}
+	s.clearLoginFailures(ip)
 	sess := s.issueSession(w)
 	s.logInfo("Admin", "管理员登录控制台成功")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -203,6 +321,10 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
 	if cookie, err := r.Cookie(adminCookieName); err == nil && cookie.Value != "" {
 		s.sessionMu.Lock()
 		delete(s.sessions, cookie.Value)
@@ -213,6 +335,7 @@ func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -239,8 +362,12 @@ func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_NEW_SECRET_INVALID", "message": err.Error()}})
 		return
 	}
+	s.sessionMu.Lock()
+	s.sessions = make(map[string]*adminSession)
+	s.sessionMu.Unlock()
+	sess := s.issueSession(w)
 	s.logInfo("Admin", "管理员登录密码已更新")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf_token": sess.CSRFToken})
 }
 
 func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
@@ -508,7 +635,7 @@ func (s *Server) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 	resp, err := client.Do(req)
 	latencyMs := time.Since(start).Milliseconds()
 	if err != nil {
-		s.logWarn("Proxy", "出站代理测活失败 (%s): %v", targetProxy, err)
+		s.logWarn("Proxy", "出站代理测活失败 (%s): %v", proxy.RedactProxyURL(targetProxy), err)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":         false,
 			"latency_ms": latencyMs,
@@ -537,23 +664,39 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var patch struct {
-		LogLevel                *string `json:"log_level"`
-		MaxConcurrent           *int    `json:"max_concurrent"`
-		MaxRequestImages        *int    `json:"max_request_images"`
-		QueueWaitMs             *int    `json:"queue_wait_ms"`
-		QueueMaxPending         *int    `json:"queue_max_pending"`
-		PostTextIdleGraceMs     *int    `json:"post_text_idle_grace_ms"`
-		DowngradeBackoffRetries *int    `json:"downgrade_backoff_retries"`
-		PrefixCacheEnabled      *bool              `json:"prefix_cache_enabled"`
-		NativeYoutubeEnabled    *bool              `json:"native_youtube_enabled"`
-		OutboundProxy           *string            `json:"outbound_proxy"`
-		ModelEfforts            *map[string]string `json:"model_efforts"`
+		LogLevel                         *string            `json:"log_level"`
+		MaxConcurrent                    *int               `json:"max_concurrent"`
+		MaxRequestImages                 *int               `json:"max_request_images"`
+		QueueWaitMs                      *int               `json:"queue_wait_ms"`
+		QueueMaxPending                  *int               `json:"queue_max_pending"`
+		PostTextIdleGraceMs              *int               `json:"post_text_idle_grace_ms"`
+		DowngradeBackoffRetries          *int               `json:"downgrade_backoff_retries"`
+		PrefixCacheEnabled               *bool              `json:"prefix_cache_enabled"`
+		NativeYoutubeEnabled             *bool              `json:"native_youtube_enabled"`
+		OutboundProxy                    *string            `json:"outbound_proxy"`
+		ModelEfforts                     *map[string]string `json:"model_efforts"`
+		DCEnabled                        *bool              `json:"dc_enabled"`
+		UsageQueryEnabled                *bool              `json:"usage_query_enabled"`
+		UsageReadOnlyCredentialsEnabled  *bool              `json:"usage_read_only_credentials_enabled"`
+		QuotaBackgroundRefreshEnabled    *bool              `json:"quota_background_refresh_enabled"`
+		QuotaRefreshIntervalSeconds      *int               `json:"quota_refresh_interval_seconds"`
+		QuotaCacheTTLSeconds             *int               `json:"quota_cache_ttl_seconds"`
+		BusinessSharedPoolVisible        *bool              `json:"business_shared_pool_visible"`
+		ConversationCleanupEnabled       *bool              `json:"conversation_cleanup_enabled"`
+		ConversationScheduleEnabled      *bool              `json:"conversation_schedule_enabled"`
+		ConversationMinIdleSeconds       *int               `json:"conversation_min_idle_seconds"`
+		ConversationAuditRetentionDays   *int               `json:"conversation_audit_retention_days"`
+		ConversationAllEnabled           *bool              `json:"conversation_all_enabled"`
+		ConversationScheduleIntervalMins *int               `json:"conversation_schedule_interval_minutes"`
+		ConversationQueueLimit           *int               `json:"conversation_queue_limit"`
+		ConversationQueuePaused          *bool              `json:"conversation_queue_paused"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&patch); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_PAYLOAD_NOT_JSON"}})
 		return
 	}
-	prevPrefix := s.Engine.Store.Settings().PrefixCacheEnabled
+	prevSettings := s.Engine.Store.Settings()
+	prevPrefix := prevSettings.PrefixCacheEnabled
 	updated, err := s.Engine.Store.UpdateSettings(func(cfg *store.Settings) error {
 		if patch.LogLevel != nil {
 			cfg.LogLevel = strings.TrimSpace(*patch.LogLevel)
@@ -602,9 +745,33 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 				cfg.ModelEfforts = clean
 			}
 		}
+		if err := applyDCSettingPatch(cfg, dcSettingPatch{
+			DCEnabled:                        patch.DCEnabled,
+			UsageQueryEnabled:                patch.UsageQueryEnabled,
+			UsageReadOnlyCredentialsEnabled:  patch.UsageReadOnlyCredentialsEnabled,
+			QuotaBackgroundRefreshEnabled:    patch.QuotaBackgroundRefreshEnabled,
+			QuotaRefreshIntervalSeconds:      patch.QuotaRefreshIntervalSeconds,
+			QuotaCacheTTLSeconds:             patch.QuotaCacheTTLSeconds,
+			BusinessSharedPoolVisible:        patch.BusinessSharedPoolVisible,
+			ConversationCleanupEnabled:       patch.ConversationCleanupEnabled,
+			ConversationScheduleEnabled:      patch.ConversationScheduleEnabled,
+			ConversationMinIdleSeconds:       patch.ConversationMinIdleSeconds,
+			ConversationAuditRetentionDays:   patch.ConversationAuditRetentionDays,
+			ConversationAllEnabled:           patch.ConversationAllEnabled,
+			ConversationScheduleIntervalMins: patch.ConversationScheduleIntervalMins,
+			ConversationQueueLimit:           patch.ConversationQueueLimit,
+			ConversationQueuePaused:          patch.ConversationQueuePaused,
+		}); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
+		var dcErr *dcAPIErr
+		if errors.As(err, &dcErr) {
+			writeDCError(w, dcErr.status, dcErr.code, dcErr.message, dcErr.retryable, nil)
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_CONFIG_SAVE_FAIL", "message": err.Error()}})
 		return
 	}
@@ -618,6 +785,7 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		s.Logger.SetLevel(updated.LogLevel)
 	}
 	s.Engine.Queue.Pump()
+	s.dcSettingsChanged(prevSettings, updated)
 	s.logInfo("Settings", "系统配置已更新 (prefix_cache=%v, queue_wait=%dms, backoff=%d, log_level=%s)",
 		updated.PrefixCacheEnabled, updated.QueueWaitMs, updated.DowngradeBackoffRetries, updated.LogLevel)
 	writeJSON(w, http.StatusOK, updated)
@@ -633,9 +801,29 @@ func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Name string `json:"name"`
+		Name       string `json:"name"`
+		ReadOnly   bool   `json:"read_only"`
+		UsageKeyID string `json:"usage_key_id"`
+		BoundKeyID string `json:"bound_key_id"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+	if body.ReadOnly {
+		bound := strings.TrimSpace(body.UsageKeyID)
+		if bound == "" {
+			bound = strings.TrimSpace(body.BoundKeyID)
+		}
+		rec, plain, err := s.Engine.Store.CreateReadOnlyUsageCredential(bound, body.Name)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_KEY_MINT_FAIL", "message": err.Error()}})
+			return
+		}
+		s.logInfo("APIKey", "已签发只读用量查询凭据 %s (bound=%s)", rec.ID, bound)
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"key":       rec,
+			"plaintext": plain,
+		})
+		return
+	}
 	rec, plain, err := s.Engine.Store.CreateAPIKey(body.Name)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_KEY_MINT_FAIL", "message": err.Error()}})
@@ -650,7 +838,36 @@ func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminKeyByID(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimPrefix(r.URL.Path, "/api/console/keys/")
+	rest := strings.TrimPrefix(r.URL.Path, "/api/console/keys/")
+	if strings.HasSuffix(rest, "/reveal") {
+		id := strings.TrimSuffix(rest, "/reveal")
+		if id == "" || strings.Contains(id, "/") {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_ROUTE_MISSING"}})
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+			return
+		}
+		secret, err := s.Engine.Store.RevealAPIKeySecret(id)
+		if errors.Is(err, store.ErrAPIKeySecretUnavailable) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+				"code":    "ROBIN_KEY_SECRET_UNAVAILABLE",
+				"message": "该密钥未保存明文，仅在签发时显示一次；请停用旧密钥并签发新密钥",
+			}})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_KEY_MISSING"}})
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		s.logInfo("APIKey", "管理员显式读取已保存密钥 %s", id)
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "secret": secret})
+		return
+	}
+	id := rest
 	if id == "" || strings.Contains(id, "/") {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_ROUTE_MISSING"}})
 		return
@@ -725,32 +942,11 @@ func (s *Server) handleAdminUpdateCheck(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAdminUsage(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
-		return
-	}
-	days := 7
-	if rawDays := strings.TrimSpace(r.URL.Query().Get("days")); rawDays != "" {
-		if n, err := strconv.Atoi(rawDays); err == nil && (n == 7 || n == 14 || n == 30) {
-			days = n
-		}
-	}
-	writeJSON(w, http.StatusOK, s.Usage.Report(days))
+	s.handleAdminUsageDCAware(w, r)
 }
 
 func (s *Server) handleAdminUsageClear(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
-		return
-	}
-	if s.Usage != nil {
-		if err := s.Usage.Clear(); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"code": "ROBIN_USAGE_CLEAR_FAIL", "message": err.Error()}})
-			return
-		}
-	}
-	s.logInfo("Usage", "已清空 Token 消耗统计记录")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	s.handleAdminUsageClearDCAware(w, r)
 }
 
 // StartUpgradeReprobeIfNeeded 在检测到版本覆盖升级（ROBIN_UPGRADE_REPROBE=1 或 state.json 版本变更）
@@ -760,8 +956,12 @@ func (s *Server) StartUpgradeReprobeIfNeeded(ctx context.Context) {
 		return
 	}
 	prevVer := s.Engine.Store.LastRunVersion()
+	curVer := Version
+	if c := strings.TrimSpace(BuildCommit); c != "" {
+		curVer = Version + "+" + c
+	}
 	forceEnv := strings.TrimSpace(os.Getenv("ROBIN_UPGRADE_REPROBE")) == "1"
-	versionChanged := prevVer != "" && prevVer != Version
+	versionChanged := prevVer != "" && prevVer != curVer
 	isUpgrade := forceEnv || versionChanged
 
 	accs := s.Engine.Store.ListAccounts()
@@ -774,7 +974,7 @@ func (s *Server) StartUpgradeReprobeIfNeeded(ctx context.Context) {
 			targets = append(targets, acc)
 		}
 	}
-	_ = s.Engine.Store.SetLastRunVersion(Version)
+	_ = s.Engine.Store.SetLastRunVersion(curVer)
 	if len(targets) == 0 {
 		return
 	}
@@ -801,7 +1001,7 @@ func (s *Server) StartUpgradeReprobeIfNeeded(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		s.logInfo("Upgrade", "检测到版本升级或未确认套餐账号（prev=%s -> cur=%s），后台静默重新探活 %d 个账号...", prevVer, Version, len(targets))
+		s.logInfo("Upgrade", "检测到版本升级或未确认套餐账号（prev=%s -> cur=%s），后台静默重新探活 %d 个账号...", prevVer, curVer, len(targets))
 		var wg sync.WaitGroup
 		sem := make(chan struct{}, 3)
 		for _, acc := range targets {
@@ -887,7 +1087,7 @@ func (s *Server) refreshSingleAccount(ctx context.Context, accID, email string) 
 	}
 	sub, subErr := s.Engine.RPC.FetchSubscription(ctx, tok)
 	quota, quotaErr := s.Engine.RPC.FetchUsageInfo(ctx, tok)
-	_, _ = s.Engine.Store.UpdateAccount(accID, func(a *store.AccountRecord) error {
+	_, saveErr := s.Engine.Store.UpdateAccount(accID, func(a *store.AccountRecord) error {
 		if sub.Status == "ok" {
 			a.Subscription = sub
 			// 探测确认套餐后清理历史遗留的 rejected 模型拦截标记（保留 verified），避免覆盖升级卡死。
@@ -910,9 +1110,13 @@ func (s *Server) refreshSingleAccount(ctx context.Context, accID, email string) 
 		}
 		return nil
 	})
+	if saveErr != nil {
+		s.logWarn("Accounts", "账号 %s 探测结果保存失败: %v", email, saveErr)
+		return sub, quota, fmt.Errorf("账号探测结果保存失败：%w", saveErr)
+	}
 	summary := fmt.Sprintf("Tier=%s · Quota=%s", strings.ToUpper(sub.Tier), quota.Status)
 	if len(quota.UsageRows) > 0 && quota.UsageRows[0].ProviderPercent != nil {
-		summary = fmt.Sprintf("Tier=%s · %s %.1f%% 已用", strings.ToUpper(sub.Tier), quota.UsageRows[0].Label, *quota.UsageRows[0].ProviderPercent)
+		summary = fmt.Sprintf("Tier=%s · %s %.1f%% 已用", strings.ToUpper(sub.Tier), usageWindowLabel(quota.UsageRows[0]), *quota.UsageRows[0].ProviderPercent)
 	}
 	abnormal := subErr != nil || quotaErr != nil
 	s.Engine.Store.RecordQuotaEvent(store.QuotaEvent{
@@ -1018,13 +1222,28 @@ func (s *Server) finalizeOAuthTokens(ctx context.Context, mf *managedOAuthFlow, 
 
 	var termsInfo oauth.TermsInfo
 	if mf.AcceptTerms {
-		ti, _ := s.Engine.RPC.AcceptMainTerms(ctx, toks.AccessToken, "en")
+		ti, termsErr := s.Engine.RPC.AcceptMainTerms(ctx, toks.AccessToken, "en")
+		if termsErr != nil {
+			code := ti.ErrorCode
+			if code == "" {
+				code = "ROBIN_TERMS_ACCEPT_FAIL"
+			}
+			return nil, code, fmt.Errorf("管理员已选择确认服务条款，但确认失败：%w", termsErr)
+		}
 		termsInfo = ti
 	}
 	subInfo, _ := s.Engine.RPC.FetchSubscription(ctx, toks.AccessToken)
 	quotaInfo, _ := s.Engine.RPC.FetchUsageInfo(ctx, toks.AccessToken)
 
-	saved, err := s.Engine.Store.UpsertAccount(&store.AccountRecord{
+	auditDetail := ""
+	if termsInfo.Status == "accepted" {
+		auditDetail = fmt.Sprintf(
+			"version=%d operator=admin_oauth accepted_at=%s",
+			termsInfo.Version,
+			termsInfo.AcceptedAt,
+		)
+	}
+	saved, err := s.Engine.Store.UpsertAccountWithAudit(&store.AccountRecord{
 		ID:           mf.TargetAccountID,
 		Email:        ident.Email,
 		Subject:      ident.Subject,
@@ -1036,7 +1255,7 @@ func (s *Server) finalizeOAuthTokens(ctx context.Context, mf *managedOAuthFlow, 
 		Subscription: subInfo,
 		Terms:        termsInfo,
 		Quota:        quotaInfo,
-	})
+	}, auditDetail)
 	if err != nil {
 		s.logError("OAuth", "保存账号凭据失败: %v", err)
 		return nil, "ROBIN_STORAGE_FAIL", err
@@ -1085,7 +1304,6 @@ func (s *Server) handleOAuthFlowByID(w http.ResponseWriter, r *http.Request) {
 		}
 		var body struct {
 			CallbackURL string `json:"callback_url"`
-			AcceptTerms *bool  `json:"accept_terms,omitempty"`
 		}
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 8192+1))
 		if err != nil || len(raw) > 8192 {
@@ -1098,9 +1316,6 @@ func (s *Server) handleOAuthFlowByID(w http.ResponseWriter, r *http.Request) {
 		}
 		mf.mu.Lock()
 		curStatus := mf.Status
-		if body.AcceptTerms != nil {
-			mf.AcceptTerms = *body.AcceptTerms
-		}
 		mf.mu.Unlock()
 		if curStatus != "pending" {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": "ROBIN_OAUTH_NOT_PENDING", "message": "该授权会话已结束，请重新生成链接"}})
@@ -1186,11 +1401,29 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 	switch {
 	case action == "" && r.Method == http.MethodPatch:
 		var patch struct {
-			Label   *string `json:"label"`
-			Enabled *bool   `json:"enabled"`
+			UltraMultiplier *int    `json:"ultra_multiplier"`
+			Label           *string `json:"label"`
+			Enabled         *bool   `json:"enabled"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&patch); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_PAYLOAD_NOT_JSON"}})
+			return
+		}
+		if patch.UltraMultiplier != nil {
+			if patch.Label != nil || patch.Enabled != nil {
+				writeJSON(w, 400, map[string]any{"error": map[string]any{"code": "ROBIN_MULTIPLIER_ONLY"}})
+				return
+			}
+			_, err := s.Engine.Store.SetUltraMultiplier(accID, *patch.UltraMultiplier)
+			if err == store.ErrUltraMultiplier {
+				writeJSON(w, 400, map[string]any{"error": map[string]any{"code": "ROBIN_INVALID_ULTRA_MULTIPLIER"}})
+				return
+			}
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"error": map[string]any{"code": "ROBIN_ACCOUNT_SAVE_FAIL"}})
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
 			return
 		}
 		updated, err := s.Engine.Store.UpdateAccount(accID, func(a *store.AccountRecord) error {
@@ -1203,7 +1436,18 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 			return nil
 		})
 		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_ACCOUNT_MISSING"}})
+			if _, ok := s.Engine.Store.GetAccount(accID); !ok {
+				writeJSON(w, http.StatusNotFound, map[string]any{
+					"error": map[string]any{"code": "ROBIN_ACCOUNT_MISSING"},
+				})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": map[string]any{
+					"code":    "ROBIN_ACCOUNT_SAVE_FAIL",
+					"message": err.Error(),
+				},
+			})
 			return
 		}
 		if patch.Enabled != nil && !*patch.Enabled {
@@ -1244,19 +1488,41 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		ti, err := s.Engine.RPC.AcceptMainTerms(r.Context(), tok, "en")
-		_, _ = s.Engine.Store.UpdateAccount(accID, func(a *store.AccountRecord) error {
-			a.Terms = ti
-			return nil
-		})
 		if err != nil {
 			s.logWarn("Terms", "账号 %s 确认条款失败: %v", accID, err)
-			writeJSON(w, http.StatusBadGateway, map[string]any{"terms": ti, "error": map[string]any{"code": ti.ErrorCode, "message": err.Error()}})
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"terms": ti,
+				"error": map[string]any{"code": ti.ErrorCode, "message": err.Error()},
+			})
 			return
 		}
-		s.logInfo("Terms", "账号 %s 已确认 Gemini 主服务条款 (v%d)", accID, ti.Version)
+		if ti.Status != "accepted" {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"terms": ti,
+				"error": map[string]any{
+					"code":    "ROBIN_TERMS_NOT_ACCEPTED",
+					"message": "上游未确认服务条款，请稍后重试",
+				},
+			})
+			return
+		}
+		if _, err := s.Engine.Store.AcceptAccountTerms(accID, ti, "admin_console"); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": map[string]any{
+					"code":    "ROBIN_STORAGE_FAIL",
+					"message": "条款已向上游确认，但本地保存失败：" + err.Error(),
+				},
+			})
+			return
+		}
+		s.logInfo("Terms", "账号 %s 已由管理员确认 Gemini 主服务条款 (v%d)", accID, ti.Version)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "terms": ti})
 
 	case action == "test" && r.Method == http.MethodPost:
+		if _, ok := s.Engine.Store.GetAccount(accID); !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_ACCOUNT_MISSING"}})
+			return
+		}
 		var body struct {
 			Model  string `json:"model"`
 			Prompt string `json:"prompt"`
@@ -1272,16 +1538,18 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 		msgs := []cache.ChatMessage{{Role: "user", Content: body.Prompt}}
 		sysPrompt, fullPrompt, _ := assembleTurnPrompt(msgs, pol, nil)
 		res, err := s.Engine.ExecuteTurn(r.Context(), engine.TurnRequest{
-			OwnerID:       "admin_test",
-			Partition:     "admin",
-			SessionHint:   accID,
-			Model:         body.Model,
-			ThinkingLevel: 1,
-			Messages:      msgs,
-			SystemPrompt:  sysPrompt,
-			FullPrompt:    fullPrompt,
-			Policy:        pol,
-			StoreDisabled: true,
+			OwnerID:                "admin_test",
+			Partition:              "admin",
+			ForceAccountID:         accID,
+			Model:                  body.Model,
+			ThinkingLevel:          1,
+			Messages:               msgs,
+			SystemPrompt:           sysPrompt,
+			FullPrompt:             fullPrompt,
+			Policy:                 pol,
+			StoreDisabled:          true,
+			MarkGenerating:         s.markGenerating,
+			OnConversationObserved: s.conversationObserver(),
 		})
 		if err != nil {
 			s.logWarn("Test", "账号 %s 冒烟测试失败 (%s): %v", accID, body.Model, err)

@@ -133,7 +133,7 @@ func (q *AdmissionQueue) Acquire(ctx context.Context, model, preferredAccountID 
 	if q.waiters.Len() >= maxPending || q.active+q.waiters.Len() >= DefaultMaxSockets || q.queuedBytes+rawBytes > DefaultMaxQueuedBytes {
 		q.totalRejectedFull++
 		q.mu.Unlock()
-		return nil, &QueueError{Code: "ROBIN_POOL_BUSY", Status: 429}
+		return nil, &QueueError{Code: "ROBIN_QUEUE_FULL", Status: 429}
 	}
 
 	w := &waiter{
@@ -167,10 +167,21 @@ func (q *AdmissionQueue) Acquire(ctx context.Context, model, preferredAccountID 
 		return nil, &QueueError{Code: "ROBIN_CLIENT_ABORTED", Status: 499}
 	case <-timer.C:
 		if q.cancelWaiter(w, false) {
-			return nil, &QueueError{Code: "ROBIN_POOL_BUSY", Status: 429}
+			return nil, &QueueError{Code: "ROBIN_QUEUE_TIMEOUT", Status: 429}
 		}
-		res := <-w.resCh
-		return res.grant, res.err
+		select {
+		case res := <-w.resCh:
+			return res.grant, res.err
+		case <-ctx.Done():
+			select {
+			case res := <-w.resCh:
+				if res.grant != nil {
+					res.grant.Release()
+				}
+			default:
+			}
+			return nil, &QueueError{Code: "ROBIN_CLIENT_ABORTED", Status: 499}
+		}
 	}
 }
 

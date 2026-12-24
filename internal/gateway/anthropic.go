@@ -1,17 +1,21 @@
 package gateway
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/vilk/robin2api/internal/engine"
 	"github.com/vilk/robin2api/internal/media"
 	"github.com/vilk/robin2api/internal/toolproto"
 	"github.com/vilk/robin2api/internal/translator"
+	"github.com/vilk/robin2api/internal/usage"
 )
 
 // handleAnthropicMessages implements POST /v1/messages (Anthropic Messages API),
@@ -24,6 +28,10 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	keyRec, ok := s.authenticateBearer(r)
 	if !ok {
+		writeAnthropicError(w, http.StatusUnauthorized, "authentication_error", "missing or invalid API key")
+		return
+	}
+	if keyRec.IsReadOnly() {
 		writeAnthropicError(w, http.StatusUnauthorized, "authentication_error", "missing or invalid API key")
 		return
 	}
@@ -44,7 +52,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	parsed, err := translator.ParseAnthropicRequest(rawBody, maxImages)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeAnthropicProtoError(w, err)
 		return
 	}
 	spec, suffixEffort, validModel, disabledModel := s.resolveRequestedModel(parsed.Model)
@@ -67,35 +75,53 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	policy, err := toolproto.CompilePolicy(parsed.Tools, parsed.ToolChoice)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeAnthropicProtoError(w, err)
 		return
 	}
+	policy.SingleCall = parsed.DisableParallelToolUse
 	rf, err := toolproto.NormalizeResponseFormat(parsed.ResponseFormat)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeAnthropicProtoError(w, err)
 		return
 	}
-	sysPrompt, fullPrompt, err := assembleTurnPrompt(parsed.Messages, policy, rf)
+	if err := validateToolHistory(parsed.Messages); err != nil {
+		writeAnthropicProtoError(w, err)
+		return
+	}
+	sysPrompt, fullPrompt, err := assembleScopedPrompt(parsed.Messages, policy, rf, len(parsed.Images) == 0 && rf == nil && s.Engine.Store.Settings().PrefixCacheEnabled)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeAnthropicProtoError(w, err)
 		return
 	}
+	warnLongHistory(w, fullPrompt)
 
 	s.logInfo("Anthropic", "POST /v1/messages model=%s stream=%v tools=%d key=%s", spec.ID, parsed.Stream, len(parsed.Tools), keyRec.Name)
 
+	usageStarted := s.nowFunc()
+	usageLogicalID := newLogicalRequestID()
+	partition := "anthropic"
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Robin-Prefix-Reuse")), "session") {
+		scope := strings.TrimSpace(firstSessionHint(r, parsed.SessionUser))
+		if scope != "" && len(scope) <= 256 {
+			partition = fmt.Sprintf("anthropic-cursor-%x", sha256.Sum256([]byte(scope)))
+		}
+	}
 	turnReq := engine.TurnRequest{
-		OwnerID:        keyRec.ID,
-		Partition:      "anthropic",
-		SessionHint:    firstSessionHint(r, parsed.SessionUser),
-		Model:          spec.ID,
-		ThinkingLevel:  thinkLvl,
-		Messages:       parsed.Messages,
-		SystemPrompt:   sysPrompt,
-		FullPrompt:     fullPrompt,
-		Images:         parsed.Images,
-		Policy:         policy,
-		ResponseFormat: rf,
-		RawBodyBytes:   int64(len(rawBody)),
+		OwnerID:                keyRec.ID,
+		Partition:              partition,
+		SessionHint:            firstSessionHint(r, parsed.SessionUser),
+		MarkGenerating:         s.markGenerating,
+		OnConversationObserved: s.conversationObserver(),
+		Model:                  spec.ID,
+		ThinkingLevel:          thinkLvl,
+		Messages:               parsed.Messages,
+		SystemPrompt:           sysPrompt,
+		FullPrompt:             fullPrompt,
+		Images:                 parsed.Images,
+		Policy:                 policy,
+		ResponseFormat:         rf,
+		RawBodyBytes:           int64(len(rawBody)),
+		StreamSingleCallProse:  allowOptimisticSingleCallStream(r.Header),
 	}
 
 	msgID := "msg_" + randHex(12)
@@ -118,6 +144,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			kw.Header().Set("X-Robin-Queue-Wait-Ms", strconv.FormatInt(res.QueueWaitMs, 10))
 		}
 		s.recordTurnUsage("anthropic", res)
+		s.recordTurnUsageV2(usage.OperationMessagesCreate, turnReq, res, usageStarted, usageLogicalID)
 		s.logInfo("Anthropic", "non-stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v%s", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed(), formatAttrLog(res.Attribution))
 		payload := translator.BuildAnthropicMessage(msgID, res.Model, res.Text, res.ToolCalls, res.PromptTokens, res.CompletionTokens, res.CachedTokens)
 		writeJSON(kw, http.StatusOK, payload)
@@ -167,6 +194,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			writeAnthropicTurnError(w, err)
 			return
 		}
+		for _, frame := range sw.EmitCloseOpenText() {
+			_ = sk.WriteChunk(frame)
+		}
 		errPayload, _ := json.Marshal(map[string]any{
 			"type": "error",
 			"error": map[string]any{
@@ -185,6 +215,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	s.logInfo("Anthropic", "stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v%s", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), sk.KeepaliveFlushed(), formatAttrLog(res.Attribution))
 	s.recordTurnUsage("anthropic", res)
+	s.recordTurnUsageV2(usage.OperationMessagesCreate, turnReq, res, usageStarted, usageLogicalID)
 }
 
 func writeAnthropicError(w http.ResponseWriter, status int, errType, message string) {
@@ -195,6 +226,27 @@ func writeAnthropicError(w http.ResponseWriter, status int, errType, message str
 			"message": message,
 		},
 	})
+}
+
+func writeAnthropicProtoError(w http.ResponseWriter, err error) {
+	var pe *toolproto.ProtoError
+	if errors.As(err, &pe) {
+		status := pe.Status
+		if status <= 0 {
+			status = http.StatusBadRequest
+		}
+		errType := "invalid_request_error"
+		if status >= 500 {
+			errType = "api_error"
+		}
+		msg := pe.Message
+		if pe.Code != "" {
+			msg = "[" + pe.Code + "] " + pe.Message
+		}
+		writeAnthropicError(w, status, errType, msg)
+		return
+	}
+	writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 }
 
 func anthropicErrorType(err error) string {

@@ -26,6 +26,7 @@ type FunctionSchema struct {
 
 // Policy holds compiled tool schemas and selection rules for a single request turn.
 type Policy struct {
+	SingleCall      bool
 	Registry        map[string]FunctionSchema
 	ChoiceMode      string // "auto" | "none" | "required" | "function"
 	ForcedName      string
@@ -357,6 +358,10 @@ func BuildToolInstruction(policy *Policy) string {
 	} else if policy.ChoiceMode == "required" {
 		rule = "Mandatory rule: invoke at least one function from the catalog below on this turn."
 	}
+	parallel := "Use separate blocks for parallel invocations."
+	if policy.SingleCall {
+		parallel = "Emit at most ONE tool call and wait for the result before any next call."
+	}
 	return strings.Join([]string{
 		"## External Function Catalog (Text-Fence Dispatch, NOT Native Function Calling)",
 		policy.SerializedTools,
@@ -366,7 +371,7 @@ func BuildToolInstruction(policy *Policy) string {
 		`{"name":"function_name","arguments":{}}`,
 		"```",
 		"Formatting rules:",
-		"- Place one strict UTF-8 JSON object inside each ```tool_call block, matching ALL required schema properties and parameter types (escape all string newlines as \\n; no trailing commas). Use separate blocks for parallel invocations.",
+		"- Place one strict UTF-8 JSON object inside each ```tool_call block, matching ALL required schema properties and parameter types (escape all string newlines as \\n; no trailing commas). " + parallel,
 		"- Only the host client runs functions. Never fabricate outputs or call undeclared names.",
 		"- End your message immediately once your ```tool_call block(s) are written; do not output [Caller tool result], ### User, or ### Assistant tags.",
 		"- Reserve top-level ```tool_call blocks solely for real invocations; use ```json blocks when displaying sample payloads.",
@@ -382,6 +387,12 @@ func BuildToolTailReminder(policy *Policy) string {
 	if policy.ForcedName != "" {
 		return "\n\n[Dispatch Note]\nBuilt-in native function hooks are disabled. You MUST invoke \"" + policy.ForcedName + "\" by outputting a top-level ```tool_call fenced JSON block (`{\"name\":\"" + policy.ForcedName + "\",\"arguments\":{...}}`) with properly escaped JSON string newlines, then end the turn immediately without writing [Caller tool result]."
 	}
+	if policy.SingleCall {
+		if policy.ChoiceMode == "required" {
+			return "\n\n[Dispatch Note] Emit exactly one declared function in a tool_call fence and wait for its result."
+		}
+		return "\n\n[Dispatch Note] Emit at most one tool_call block. Wait for its result before calling another tool."
+	}
 	if policy.ChoiceMode == "required" {
 		names := strings.Join(policy.DeclaredNames(), ", ")
 		return "\n\n[Dispatch Note]\nBuilt-in native function hooks are disabled. You MUST invoke at least one declared function (" + names + ") on this turn by outputting one or more top-level ```tool_call fenced JSON blocks (`{\"name\":\"...\",\"arguments\":{...}}`) with properly escaped JSON string newlines, then end the turn immediately without writing [Caller tool result]."
@@ -393,6 +404,9 @@ func BuildToolTailReminder(policy *Policy) string {
 func BuildToolRecoveryInstruction(policy *Policy, errCode, detail string) string {
 	if policy == nil || !policy.Enabled {
 		return ""
+	}
+	if errCode == "ROBIN_PARALLEL_TOOL_CALLS_DISABLED" {
+		return "\n\n[Format Recovery Notice] No calls ran. Emit exactly one tool_call block for the first necessary operation and wait for its result."
 	}
 	target := "a declared function"
 	if policy.ForcedName != "" {

@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#ece5d5">
   <title>ROBIN2API · 控制台</title>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=DM+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;700;900&display=swap">
   <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="data:,">
 </head>
 <body>
   <header class="top">
@@ -22,6 +22,13 @@
         <button class="tab-btn" data-tab="keys" type="button">API 密钥</button>
         <button class="tab-btn" data-tab="logs" type="button">运行日志</button>
         <button class="tab-btn" data-tab="settings" type="button">系统设置</button>
+      </div>
+      <div class="tab-bar dc-nav" id="dcTabBar" hidden>
+        <button class="tab-btn" data-tab="usage" type="button">用量</button>
+        <button class="tab-btn" data-tab="quota" type="button">额度</button>
+        <button class="tab-btn" data-tab="access" type="button">接入设置</button>
+        <button class="tab-btn" data-tab="conversations" type="button">对话清理</button>
+        <button class="tab-btn" data-tab="tasks" type="button">任务</button>
       </div>
       <div class="nav-right">
         <button class="nav-update-pill" id="navUpdateBadge" type="button" hidden>发现新版</button>
@@ -317,6 +324,15 @@
                 <span>订阅等级</span>
                 <strong id="panelTier">未检测</strong>
               </div>
+              <div id="ultraWeightPanel" class="form-field" hidden>
+                <label for="ultraWeight">Ultra 用量档位（相对 Pro）</label>
+                <select id="ultraWeight">
+                  <option value="0">未确认，暂停多账号额度估算</option>
+                  <option value="5">Ultra 5x</option>
+                  <option value="20">Ultra 20x</option>
+                </select>
+                <small>按 Google One 订阅选择，变更后自动保存。仅影响用量展示，不改变路由或模型权限。</small>
+              </div>
               <div class="panel-meta-row">
                 <span>主服务条款</span>
                 <strong id="panelTerms">未检测</strong>
@@ -564,6 +580,360 @@
       </div>
     </section>
 
+    <!-- TAB 7: 用量（D 用量视图） -->
+    <section class="tab-panel" id="tab-usage" hidden>
+      <div class="page-wrap">
+        <div class="section-head">
+          <div>
+            <h2>用量</h2>
+            <p class="section-sub" id="dcUsageSub">估算 Token · 时区 Asia/Shanghai · 数据以服务端用量事件为准</p>
+          </div>
+          <div class="head-actions">
+            <div class="usage-days-pills" id="dcUsageDaysPills" role="group" aria-label="统计天数">
+              <button class="lvl-btn active" data-days="7" type="button">7 天</button>
+              <button class="lvl-btn" data-days="14" type="button">14 天</button>
+              <button class="lvl-btn" data-days="30" type="button">30 天</button>
+            </div>
+            <button class="btn-outline btn-compact" id="dcUsageRefresh" type="button">刷新用量 ↻</button>
+          </div>
+        </div>
+
+        <div class="panel-surface dc-filter-bar" role="search" aria-label="用量筛选">
+          <label class="dc-filter-item">模型
+            <select id="dcUsageModel"><option value="">全部模型</option></select>
+          </label>
+          <label class="dc-filter-item">账号
+            <select id="dcUsageAccount"><option value="">全部账号</option></select>
+          </label>
+          <label class="dc-filter-item">Key
+            <select id="dcUsageKey"><option value="">全部 Key</option></select>
+          </label>
+          <span class="dc-muted" id="dcLegacyHint">模型 / 账号 / Key 筛选仅影响 v2 已归属事件，升级前未分配数据单独列出。</span>
+        </div>
+
+        <div class="dc-banner dc-banner-warn" id="dcUsageNoData" hidden role="status"></div>
+        <div class="dc-banner dc-banner-err" id="dcUsagePersistWarn" hidden role="alert"></div>
+
+        <div class="panel-surface dc-usage-card">
+          <div class="dc-flag-row">
+            <span class="pill tier-badge" id="dcUsageEstimated">估算值</span>
+            <span class="dc-muted">追踪起点：<strong id="dcUsageSince">未知</strong></span>
+            <span class="dc-muted">统计天数：<strong id="dcUsageDays">7</strong> · 时区：<strong id="dcUsageTz">Asia/Shanghai</strong></span>
+          </div>
+
+          <div class="usage-kpi-grid dc-usage-kpi-grid">
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">今日请求</span>
+              <strong class="usage-kpi-val" id="dcUsageTodayReqs">暂无</strong>
+              <span class="usage-kpi-sub" id="dcUsageTodaySub">今日：暂无</span>
+            </div>
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">窗口请求</span>
+              <strong class="usage-kpi-val" id="dcUsageReqs">0</strong>
+              <span class="usage-kpi-sub" id="dcUsageReqsSub">来源：v2 已归属事件</span>
+            </div>
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">输入 Token</span>
+              <strong class="usage-kpi-val" id="dcUsageIn">0</strong>
+              <span class="usage-kpi-sub" id="dcUsageInSub">含缓存子集</span>
+            </div>
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">输出 Token</span>
+              <strong class="usage-kpi-val" id="dcUsageOut">0</strong>
+              <span class="usage-kpi-sub" id="dcUsageOutSub">总计 <span id="dcUsageTotal">0</span></span>
+            </div>
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">缓存 Token（输入子集）</span>
+              <strong class="usage-kpi-val" id="dcUsageCached">0</strong>
+              <span class="usage-kpi-sub">缓存不重复计入总量</span>
+            </div>
+            <div class="usage-kpi-card">
+              <span class="usage-kpi-label">升级前未分配</span>
+              <strong class="usage-kpi-val dc-val-muted" id="dcUsageLegacyReqs">无</strong>
+              <span class="usage-kpi-sub" id="dcUsageLegacyText">无</span>
+            </div>
+          </div>
+
+          <div class="dc-sub-title">每日趋势（区分已观测 / 零值 / 追踪起点前）</div>
+          <div class="dc-day-list" id="dcUsageDaily"><div class="usage-empty">暂无每日趋势数据</div></div>
+
+          <div class="dc-dim-grid">
+            <div class="dc-dim-box">
+              <div class="dc-sub-title">按 Key</div>
+              <div class="dc-dim-list" id="dcUsageByKey"><span class="dc-muted">暂无</span></div>
+            </div>
+            <div class="dc-dim-box">
+              <div class="dc-sub-title">按账号</div>
+              <div class="dc-dim-list" id="dcUsageByAccount"><span class="dc-muted">暂无</span></div>
+            </div>
+            <div class="dc-dim-box">
+              <div class="dc-sub-title">按模型</div>
+              <div class="dc-dim-list" id="dcUsageByModel"><span class="dc-muted">暂无</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-surface dc-danger-zone">
+          <h3>清空本地用量统计</h3>
+          <p class="dc-muted">仅清空本地用量事件、聚合与迁移后视图；<strong>不会</strong>清除额度快照、对话台账或任务审计，<strong>与“删除远端对话”完全不同</strong>。此操作不可撤销。</p>
+          <div class="dc-inline-actions">
+            <button class="btn-outline btn-compact" id="dcUsageClearOpen" type="button">清空本地用量…</button>
+          </div>
+          <div class="dc-confirm-panel" id="dcUsageClearBox" hidden>
+            <p class="dc-warn-text" role="alert">请输入 <code>清空本地用量</code> 以确认。此操作只影响本地 Token 统计，不删除任何远端对话。</p>
+            <label class="dc-filter-item">确认口令
+              <input id="dcUsageClearInput" type="text" autocomplete="off" placeholder="清空本地用量" aria-label="清空本地用量确认口令">
+            </label>
+            <div class="dc-inline-actions">
+              <button class="btn-badge btn-compact" id="dcUsageClearConfirm" type="button" disabled>确认清空本地用量</button>
+              <button class="btn-outline btn-compact" id="dcUsageClearCancel" type="button">取消</button>
+            </div>
+          </div>
+        </div>
+
+        <p class="dc-inline-err" id="dcUsageErr" hidden role="alert"></p>
+      </div>
+    </section>
+
+    <!-- TAB 8: 额度（D 额度视图） -->
+    <section class="tab-panel" id="tab-quota" hidden>
+      <div class="page-wrap">
+        <div class="section-head">
+          <div>
+            <h2>额度</h2>
+            <p class="section-sub">逐账号 / 逐窗口快照；未知显示“未知”，旧快照保留原值并标注，不会清零。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn-outline btn-compact" id="dcQuotaRefreshAll" type="button">全部刷新 ↻</button>
+            <button class="btn-outline btn-compact" id="dcQuotaReload" type="button">重新加载</button>
+          </div>
+        </div>
+
+        <div class="panel-surface dc-quota-shared">
+          <div class="panel-head-row">
+            <h3>业务共享池摘要</h3>
+            <span class="key-meta" id="dcSharedMeta">来源：/v1/usage/quota · 范围仅显示服务端返回</span>
+          </div>
+          <div id="dcSharedQuota" role="region" aria-live="polite"><div class="dc-muted">载入中…</div></div>
+          <p class="dc-muted" id="dcSharedNote">共享池摘要关闭时这里会明确显示“无可见额度”，个人用量仍可在「用量」页查询。</p>
+        </div>
+
+        <div class="dc-banner dc-banner-err" id="dcQuotaErr" hidden role="alert"></div>
+        <div class="dc-muted dc-quota-tip" id="dcQuotaStatus">后台刷新与手动刷新共享同一分项结果；同一账号进行中的刷新不会重复发起。</div>
+
+        <div class="dc-quota-list" id="dcQuotaList"><div class="dc-empty">暂无可展示的账号额度。</div></div>
+      </div>
+    </section>
+
+    <!-- TAB 9: 接入设置 -->
+    <section class="tab-panel" id="tab-access" hidden>
+      <div class="page-wrap">
+        <div class="section-head">
+          <div>
+            <h2>接入设置</h2>
+            <p class="section-sub">查询开关、Key 可见范围、刷新/缓存与脱敏 CC Switch 示例。本页不显示也不复制任何其他 Key 明文。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn-outline btn-compact" id="dcAccessReload" type="button">重新载入设置</button>
+          </div>
+        </div>
+
+        <div class="dc-banner dc-banner-warn" id="dcAccessSaved" hidden role="status"></div>
+        <div class="dc-banner dc-banner-err" id="dcAccessErr" hidden role="alert"></div>
+
+        <div class="settings-grid dc-access-grid">
+          <article class="panel-surface set-card">
+            <span class="set-icon">⚙</span>
+            <h3>查询与总开关</h3>
+            <label class="toggle-row"><input id="dcSetDcEnabled" type="checkbox"><span>启用 D+F 新模块（dc_enabled，默认关闭）</span></label>
+            <label class="toggle-row"><input id="dcSetUsageQuery" type="checkbox"><span>开放业务用量查询 /v1/usage*（usage_query_enabled）</span></label>
+            <label class="toggle-row"><input id="dcSetRoCreds" type="checkbox"><span>允许专用只读查询凭据（usage_read_only_credentials_enabled）</span></label>
+            <p class="dc-muted">关闭时查询路由返回 503 ROBIN_FEATURE_DISABLED；管理快照仍可按总开关查看。</p>
+          </article>
+
+          <article class="panel-surface set-card">
+            <span class="set-icon">◎</span>
+            <h3>额度刷新与缓存</h3>
+            <label class="toggle-row"><input id="dcSetQuotaBg" type="checkbox"><span>启用后台额度刷新（quota_background_refresh_enabled，默认关闭）</span></label>
+            <div class="set-pair">
+              <label>刷新间隔（秒，300–86400）<input id="dcSetQuotaInterval" type="number" min="300" max="86400" step="1"></label>
+              <label>缓存 TTL（秒，60–3600）<input id="dcSetQuotaTtl" type="number" min="60" max="3600" step="1"></label>
+            </div>
+            <p class="dc-muted">快照过期只标记旧快照（stale），不会把旧值清零。</p>
+          </article>
+
+          <article class="panel-surface set-card">
+            <span class="set-icon">◈</span>
+            <h3>Key 可见范围与共享池</h3>
+            <label class="toggle-row"><input id="dcSetSharedVisible" type="checkbox"><span>向业务 Key 显示共享池额度摘要（business_shared_pool_visible，默认关闭）</span></label>
+            <label class="dc-toggle-row">关闭时 /v1/usage/quota 返回 scope=none、空窗口，明确无可见额度</label>
+            <p class="dc-muted">个人用量与历史不受该项影响，仍可查询。</p>
+            <label class="dc-filter-item">当前业务 Key（仅选择 Key ID 查看脱敏示例）
+              <select id="dcAccessKeySelect"><option value="">不选择（仅占位符）</option></select>
+            </label>
+            <p class="dc-muted" id="dcAccessKeyHint">只展示 Key 名称与匿名 ID；任何情况下都不显示或复制明文。</p>
+          </article>
+
+          <article class="panel-surface set-card">
+            <span class="set-icon">☍</span>
+            <h3>CC Switch 示例（脱敏，未实测）</h3>
+            <p class="dc-warn-text" role="alert">CC Switch 未实测：仅基于公开资料整理草案，未在目标客户端验证，不声明已兼容。</p>
+            <div class="dc-endpoint-row">
+              <code class="ep-url" id="dcAccessEndpoint">-</code>
+              <button class="btn-mini-accent" id="dcCopyEndpoint" type="button">复制查询端点</button>
+            </div>
+            <pre class="dc-code-block" id="dcCcSwitchExample" tabindex="0" aria-label="脱敏 CC Switch 自定义脚本示例"></pre>
+            <div class="dc-inline-actions">
+              <button class="btn-outline btn-compact" id="dcCopyCcSwitch" type="button">复制脱敏示例</button>
+              <span class="dc-muted" id="dcCopyResult" role="status"></span>
+            </div>
+            <p class="dc-muted">只使用 GET /v1/usage/quota 与 {{apiKey}} 占位符，不携带 Cookie、管理会话或 CSRF。</p>
+          </article>
+        </div>
+
+        <div class="panel-surface dc-danger-zone">
+          <h3>对话清理开关</h3>
+          <p class="dc-muted">新批量清理、定时清理和全量清理均默认关闭；全量 C2 永远禁用。</p>
+          <label class="toggle-row"><input id="dcSetCleanupEnabled" type="checkbox"><span>启用新对话清理（conversation_cleanup_enabled）</span></label>
+          <label class="toggle-row"><input id="dcSetScheduleEnabled" type="checkbox" aria-disabled="true" disabled><span>启用定时清理（conversation_schedule_enabled，仅清理网关已追踪且空闲超时记录）</span></label>
+          <label class="dc-toggle-row">全量清理（conversation_all_enabled）固定禁用：GEMINI_WEB_HISTORY_API_UNAVAILABLE</label>
+          <div class="set-pair">
+            <label>最小空闲秒数（conversation_min_idle_seconds，默认 3600）<input id="dcSetMinIdle" type="number" min="0" step="1"></label>
+            <label>定时巡检间隔分钟（conversation_schedule_interval_minutes，5–1440，默认 30）<input id="dcSetScheduleInterval" type="number" min="5" max="1440" step="1"></label>
+            <label>审计保留天数（conversation_audit_retention_days，默认 30）<input id="dcSetAuditRetention" type="number" min="1" step="1"></label>
+          </div>
+          <div class="dc-inline-actions">
+            <button class="btn-accent btn-compact" id="dcAccessSave" type="button">保存接入设置</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 10: 对话清理（C1 仅已知 gateway ID；C2 all 禁用） -->
+    <section class="tab-panel" id="tab-conversations" hidden>
+      <div class="page-wrap">
+        <div class="section-head">
+          <div>
+            <h2>对话清理</h2>
+            <p class="section-sub">仅清理有本地创建证据（gateway）的已知对话 ID；只读预览冻结清单，不删除任何内容。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn-outline btn-compact" id="dcConvReload" type="button">刷新能力</button>
+          </div>
+        </div>
+
+        <div class="dc-banner dc-banner-err" id="dcConvCapErr" hidden role="alert"></div>
+        <div class="panel-surface dc-conv-cap">
+          <div class="panel-head-row">
+            <h3>清理能力</h3>
+            <span class="key-meta" id="dcConvCapMeta">-</span>
+          </div>
+          <div id="dcConvCaps"></div>
+        </div>
+
+        <div class="panel-surface dc-conv-form">
+          <div class="panel-head-row">
+            <h3>清理范围与只读预览</h3>
+            <span class="key-meta">默认模式：智能 gateway（仅本地已追踪记录）</span>
+          </div>
+
+          <fieldset class="dc-mode-group" id="dcConvModeGroup">
+            <legend>模式</legend>
+            <label class="dc-radio"><input type="radio" name="dcConvMode" value="gateway" checked><span>智能 gateway（C1，推荐）</span></label>
+            <label class="dc-radio dc-radio-disabled"><input type="radio" name="dcConvMode" value="all" id="dcConvAllRadio" disabled aria-disabled="true"><span>全量 all（当前禁用：GEMINI_WEB_HISTORY_API_UNAVAILABLE）</span></label>
+          </fieldset>
+
+          <div class="dc-banner dc-banner-err dc-c2-box" id="dcConvC2Box" role="alert">
+            <strong>全量 all 模式已禁用 · GEMINI_WEB_HISTORY_API_UNAVAILABLE</strong>
+            <p>当前没有经确认的公开受支持 Gemini 网页历史分页枚举、删除及复查 API，ROBIN2API 不执行全量清理。请前往 Google 官方入口手动管理：</p>
+            <ul class="dc-link-list">
+              <li><a href="https://myactivity.google.com/product/gemini" target="_blank" rel="noopener noreferrer">打开 Gemini 历史管理 ↗（myactivity.google.com）</a></li>
+              <li><a href="https://support.google.com/gemini/answer/13278892?hl=zh-Hans" target="_blank" rel="noopener noreferrer">官方历史管理说明 ↗</a></li>
+              <li><a href="https://gemini.google.com/sharing" target="_blank" rel="noopener noreferrer">公开链接独立管理（gemini.google.com/sharing）↗</a></li>
+            </ul>
+            <p>在 Google 页面先核对当前账号。只清理部分记录时请选择具体条目。若确实要清空该账号的全部历史，请在 Google 页面选择“删除” → “所有时间”，核对范围后自行确认。云端删除无法通过本地备份恢复。</p>
+            <p class="dc-muted">全量模式不覆盖固定项、分支、公开链接、Workspace 历史或其他产品记录；ROBIN2API 不会执行全量清理。</p>
+          </div>
+
+          <div class="dc-form-grid">
+            <div>
+              <div class="dc-sub-title">选择账号（必须显式勾选，不默认代表全部）</div>
+              <div class="dc-account-checks" id="dcConvAccounts" role="group" aria-label="清理账号选择"></div>
+            </div>
+            <div>
+              <div class="dc-sub-title">时间范围（按最后活动时间，左闭右开；均为空表示选定账号的全部已追踪记录）</div>
+              <div class="dc-form-grid-2">
+                <label class="dc-filter-item">起始时间（from，可选）<input id="dcConvFrom" type="datetime-local" step="1"></label>
+                <label class="dc-filter-item">结束时间（to，可选）<input id="dcConvTo" type="datetime-local" step="1"></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="dc-inline-actions">
+            <button class="btn-accent btn-compact" id="dcConvPreviewBtn" type="button">生成只读预览（不删除）</button>
+            <span class="dc-muted" id="dcConvPreviewHint">预览冻结候选与保护项，有效期 5 分钟；切换筛选会立即废弃旧预览。</span>
+          </div>
+          <p class="dc-inline-err" id="dcConvPreviewErr" hidden role="alert"></p>
+        </div>
+
+        <div class="panel-surface dc-preview-panel" id="dcConvPreviewPanel" hidden>
+          <div class="panel-head-row">
+            <h3>只读预览结果</h3>
+            <span class="key-meta" id="dcPreviewMeta">-</span>
+          </div>
+          <div id="dcPreviewStale" class="dc-banner dc-banner-err" hidden role="alert">筛选条件已变化：旧预览已废弃，请重新生成只读预览。</div>
+          <div id="dcPreviewBody"></div>
+          <div class="dc-preview-actions" id="dcPreviewActions" hidden>
+            <label class="dc-filter-item">手动执行确认（准确数量）
+              <input id="dcConfirmCount" type="number" min="0" step="1" placeholder="输入候选数量">
+            </label>
+            <button class="btn-badge btn-compact" id="dcConfirmRun" type="button" disabled>确认手动执行（创建任务）</button>
+            <button class="btn-outline btn-compact" id="dcConfirmReset" type="button">清除填入</button>
+          </div>
+          <p class="dc-inline-err" id="dcConvJobErr" hidden role="alert"></p>
+        </div>
+
+        <div class="panel-surface dc-schedule-panel">
+          <div class="panel-head-row">
+            <h3>定时清理</h3>
+            <span class="key-meta" id="dcScheduleMetaBadge">默认关闭</span>
+          </div>
+          <p class="dc-muted" id="dcScheduleStateText">定时清理默认关闭：不会创建定时清理任务。</p>
+          <p class="dc-muted" id="dcScheduleLastRun">最近巡检：尚未运行</p>
+          <label class="toggle-row"><input id="dcScheduleSwitch" type="checkbox" aria-disabled="true" disabled><span>启用定时清理（仅自动清理网关已追踪且超过空闲阈值的记录）</span></label>
+          <label class="toggle-row"><input id="dcSchedulePause" type="checkbox" disabled><span>紧急暂停（停止新任务，保留查询与取消）</span></label>
+          <p class="dc-warn-text" id="dcScheduleWarn">需先在「接入设置」启用新对话清理（conversation_cleanup_enabled）；全量 C2 仍保持禁用。</p>
+          <div class="dc-inline-actions">
+            <button class="btn-badge btn-compact" id="dcEmergencyPause" type="button">紧急暂停（停止新任务）</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 11: 任务 -->
+    <section class="tab-panel" id="tab-tasks" hidden>
+      <div class="page-wrap">
+        <div class="section-head">
+          <div>
+            <h2>任务</h2>
+            <p class="section-sub">清理任务进度、取消、失败/待复核项再预览与审计摘要。刷新页面后自动恢复任务视图。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn-outline btn-compact" id="dcTasksReload" type="button">刷新任务 ↻</button>
+          </div>
+        </div>
+        <div class="dc-banner dc-banner-err" id="dcTasksErr" hidden role="alert"></div>
+        <div class="dc-banner dc-banner-warn" id="dcTasksNotice" hidden role="status"></div>
+        <div class="dc-inline-actions" id="dcTaskFilterBar">
+          <button class="btn-outline btn-compact" data-task-filter="all" type="button">全部任务</button>
+          <button class="btn-outline btn-compact" data-task-filter="scheduled" type="button">定时任务</button>
+          <button class="btn-outline btn-compact" data-task-filter="manual" type="button">手动任务</button>
+          <button class="btn-outline btn-compact" data-task-filter="anomaly" type="button">仅异常</button>
+        </div>
+        <div class="dc-task-list" id="dcTaskList"><div class="dc-empty">暂无任务。请在「对话清理」页生成只读预览并手动确认后创建任务。</div></div>
+      </div>
+    </section>
+
     <footer class="footer">
       <span>ROBIN2API © 2026 VILK · MIT 开源协议</span>
       <span>ROBIN2API</span>
@@ -596,6 +966,15 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
       <span>设置</span>
     </button>
+  </nav>
+
+  <!-- 移动端扩展页导航（用量 / 额度 / 接入 / 对话 / 任务），窄屏可横向滚动 -->
+  <nav class="dc-mobile-extra-nav" id="dcMobileExtraNav" aria-label="扩展页导航" hidden>
+    <button class="dc-extra-tab" data-tab="usage" type="button">用量</button>
+    <button class="dc-extra-tab" data-tab="quota" type="button">额度</button>
+    <button class="dc-extra-tab" data-tab="access" type="button">接入</button>
+    <button class="dc-extra-tab" data-tab="conversations" type="button">对话</button>
+    <button class="dc-extra-tab" data-tab="tasks" type="button">任务</button>
   </nav>
 
   <!-- 弹窗：新签发 API 密钥 -->
@@ -638,8 +1017,8 @@
 
       <div class="ticket-footer-row">
         <label class="terms-check">
-          <input id="oauthAcceptTermsCheck" type="checkbox" checked>
-          <span>授权后自动确认 Gemini 主服务条款</span>
+          <input id="oauthAcceptTermsCheck" type="checkbox">
+          <span>授权后由本次明确选择确认 Gemini 主服务条款（默认不勾选）</span>
         </label>
         <button class="close-ticket" id="btnCancelOAuth" type="button">取消授权</button>
       </div>
@@ -687,6 +1066,8 @@
   </dialog>
 
   <div class="toast-banner" id="globalToast" hidden></div>
+  <script src="/dc.js"></script>
   <script src="/app.js"></script>
+  <script src="/dc-pages.js"></script>
 </body>
 </html>

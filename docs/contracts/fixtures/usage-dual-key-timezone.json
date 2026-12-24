@@ -1,0 +1,146 @@
+{
+  "synthetic": true,
+  "schema_version": 1,
+  "name": "dual-key-cross-timezone",
+  "timezone": "Asia/Shanghai",
+  "tracking_since": "2026-12-20T01:00:00Z",
+  "delivery_batch": [
+    {
+      "event_id": "evt_demo_001",
+      "logical_request_id": "req_demo_001",
+      "key_id": "key_demo_alpha",
+      "account_id": "acc_demo_a",
+      "protocol": "chat",
+      "operation": "chat.completions",
+      "model": "gemini-neon",
+      "started_at": "2026-12-21T15:30:00Z",
+      "completed_at": "2026-12-21T16:05:00Z",
+      "local_date": "2026-12-22",
+      "outcome": "success",
+      "input_tokens": 100,
+      "output_tokens": 20,
+      "cached_tokens": 40,
+      "total_tokens": 120,
+      "estimated": true,
+      "token_source": "estimate"
+    },
+    {
+      "event_id": "evt_demo_002",
+      "logical_request_id": "req_demo_002",
+      "key_id": "key_demo_beta",
+      "account_id": "acc_demo_b",
+      "protocol": "responses",
+      "operation": "responses.create",
+      "model": "gemini-carbon",
+      "started_at": "2026-12-21T15:40:00Z",
+      "completed_at": "2026-12-21T16:20:00Z",
+      "local_date": "2026-12-22",
+      "outcome": "success",
+      "input_tokens": 60,
+      "output_tokens": 10,
+      "cached_tokens": 0,
+      "total_tokens": 70,
+      "estimated": true,
+      "token_source": "estimate"
+    },
+    {
+      "event_id": "evt_demo_001",
+      "logical_request_id": "req_demo_001",
+      "key_id": "key_demo_alpha",
+      "account_id": "acc_demo_a",
+      "protocol": "chat",
+      "operation": "chat.completions",
+      "model": "gemini-neon",
+      "started_at": "2026-12-21T15:30:00Z",
+      "completed_at": "2026-12-21T16:05:00Z",
+      "local_date": "2026-12-22",
+      "outcome": "success",
+      "input_tokens": 100,
+      "output_tokens": 20,
+      "cached_tokens": 40,
+      "total_tokens": 120,
+      "estimated": true,
+      "token_source": "estimate"
+    },
+    {
+      "event_id": "evt_demo_003",
+      "logical_request_id": "req_demo_003",
+      "key_id": "key_demo_alpha",
+      "account_id": "acc_demo_a",
+      "protocol": "mcp",
+      "operation": "mcp.robin_ask",
+      "model": "gemini-neon",
+      "started_at": "2026-12-22T15:50:00Z",
+      "completed_at": "2026-12-22T16:05:00Z",
+      "local_date": "2026-12-23",
+      "outcome": "success",
+      "input_tokens": 8,
+      "output_tokens": 2,
+      "cached_tokens": 0,
+      "total_tokens": 10,
+      "estimated": true,
+      "token_source": "estimate"
+    }
+  ],
+  "expected": {
+    "as_of": "2026-12-22T16:10:00Z",
+    "unique_events": 3,
+    "totals": {
+      "requests": 3,
+      "input_tokens": 168,
+      "output_tokens": 32,
+      "cached_tokens": 40,
+      "total_tokens": 200
+    },
+    "by_key": {
+      "key_demo_alpha": {
+        "requests": 2,
+        "input_tokens": 108,
+        "output_tokens": 22,
+        "cached_tokens": 40,
+        "total_tokens": 130
+      },
+      "key_demo_beta": {
+        "requests": 1,
+        "input_tokens": 60,
+        "output_tokens": 10,
+        "cached_tokens": 0,
+        "total_tokens": 70
+      }
+    },
+    "today": {
+      "date": "2026-12-23",
+      "status": "observed",
+      "counts": {
+        "requests": 1,
+        "input_tokens": 8,
+        "output_tokens": 2,
+        "cached_tokens": 0,
+        "total_tokens": 10
+      }
+    },
+    "daily": [
+      {
+        "date": "2026-12-22",
+        "counts": {
+          "requests": 2,
+          "input_tokens": 160,
+          "output_tokens": 30,
+          "cached_tokens": 40,
+          "total_tokens": 190
+        }
+      },
+      {
+        "date": "2026-12-23",
+        "counts": {
+          "requests": 1,
+          "input_tokens": 8,
+          "output_tokens": 2,
+          "cached_tokens": 0,
+          "total_tokens": 10
+        }
+      }
+    ],
+    "after_restart_same_totals": true
+  }
+}

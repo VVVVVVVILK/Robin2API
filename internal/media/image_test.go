@@ -32,6 +32,24 @@ func TestParseDataURIAndSSRFGuard(t *testing.T) {
 	if !IsPublicIP(net.ParseIP("8.8.8.8")) {
 		t.Fatal("8.8.8.8 must be public")
 	}
+	for _, blocked := range []string{
+		"192.0.0.1",
+		"192.0.2.1",
+		"198.18.0.1",
+		"198.51.100.1",
+		"203.0.113.1",
+		"240.0.0.1",
+		"2001:db8::1",
+		"64:ff9b::1",
+		"64:ff9b:1::1",
+		"100::1",
+		"2001::1",
+		"2001:2::1",
+	} {
+		if IsPublicIP(net.ParseIP(blocked)) {
+			t.Fatalf("%s must not be public", blocked)
+		}
+	}
 }
 
 func TestUploaderResumableAndBlobCache(t *testing.T) {
@@ -75,5 +93,31 @@ func TestUploaderResumableAndBlobCache(t *testing.T) {
 	}
 	if uploads != 1 {
 		t.Fatalf("expected exactly 1 upstream upload due to cache hit, got %d", uploads)
+	}
+}
+
+func TestRemoteImageHTTPSOnlyAndSizeCaps(t *testing.T) {
+	if MaxSingleImageBytes != 10*1024*1024 {
+		t.Fatalf("MaxSingleImageBytes=%d, want 10 MiB", MaxSingleImageBytes)
+	}
+	if MaxTotalImageBytes != 24*1024*1024 {
+		t.Fatalf("MaxTotalImageBytes=%d, want 24 MiB", MaxTotalImageBytes)
+	}
+	if _, err := ParseImageReference("http://example.com/pic.png"); err == nil {
+		t.Fatal("expected plain http:// remote image URL to be rejected")
+	}
+	img, err := ParseImageReference("https://example.com/pic.png")
+	if err != nil || img.RemoteURL != "https://example.com/pic.png" {
+		t.Fatalf("expected https:// image URL accepted, got img=%+v err=%v", img, err)
+	}
+	// Three 9 MiB inline images exceed the 24 MiB total cap even though each is under 10 MiB.
+	chunk := make([]byte, 9*1024*1024)
+	inputs := []*ImageInput{
+		{Data: chunk, MimeType: "image/png"},
+		{Data: chunk, MimeType: "image/png"},
+		{Data: chunk, MimeType: "image/png"},
+	}
+	if err := DownloadRemoteImages(context.Background(), inputs, time.Second); err == nil {
+		t.Fatal("expected total image size over 24 MiB to fail")
 	}
 }

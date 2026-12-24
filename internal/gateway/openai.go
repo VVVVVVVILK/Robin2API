@@ -16,6 +16,7 @@ import (
 	"github.com/vilk/robin2api/internal/engine"
 	"github.com/vilk/robin2api/internal/media"
 	"github.com/vilk/robin2api/internal/toolproto"
+	"github.com/vilk/robin2api/internal/usage"
 )
 
 const maxRawRequestBody = 32 * 1024 * 1024
@@ -233,7 +234,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "ROBIN_METHOD_FORBIDDEN", "GET required")
 		return
 	}
-	if _, ok := s.authenticateBearer(r); !ok {
+	if keyRec, ok := s.authenticateBearer(r); !ok || keyRec.IsReadOnly() {
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "ROBIN_APIKEY_INVALID", "missing or invalid API key")
 		return
 	}
@@ -276,21 +277,22 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 }
 
 type chatCompletionReq struct {
-	Model           string                      `json:"model"`
-	Messages        []rawChatMessage            `json:"messages"`
-	Stream          bool                        `json:"stream"`
-	StreamOptions   *streamOptions              `json:"stream_options,omitempty"`
-	Tools           []toolproto.ToolDeclaration `json:"tools,omitempty"`
-	ToolChoice      any                         `json:"tool_choice,omitempty"`
-	ToolConfig      map[string]any              `json:"toolConfig,omitempty"`
-	ResponseFormat  map[string]any              `json:"response_format,omitempty"`
-	ReasoningEffort any                         `json:"reasoning_effort,omitempty"`
-	Reasoning       map[string]any              `json:"reasoning,omitempty"`
-	ThinkingLevel   *int                        `json:"thinking_level,omitempty"`
-	Store           *bool                       `json:"store,omitempty"`
-	User            string                      `json:"user,omitempty"`
-	NativeSearch    bool                        `json:"native_search,omitempty"`
-	NativeYoutube   bool                        `json:"native_youtube,omitempty"`
+	ParallelToolCalls *bool                       `json:"parallel_tool_calls,omitempty"`
+	Model             string                      `json:"model"`
+	Messages          []rawChatMessage            `json:"messages"`
+	Stream            bool                        `json:"stream"`
+	StreamOptions     *streamOptions              `json:"stream_options,omitempty"`
+	Tools             []toolproto.ToolDeclaration `json:"tools,omitempty"`
+	ToolChoice        any                         `json:"tool_choice,omitempty"`
+	ToolConfig        map[string]any              `json:"toolConfig,omitempty"`
+	ResponseFormat    map[string]any              `json:"response_format,omitempty"`
+	ReasoningEffort   any                         `json:"reasoning_effort,omitempty"`
+	Reasoning         map[string]any              `json:"reasoning,omitempty"`
+	ThinkingLevel     *int                        `json:"thinking_level,omitempty"`
+	Store             *bool                       `json:"store,omitempty"`
+	User              string                      `json:"user,omitempty"`
+	NativeSearch      bool                        `json:"native_search,omitempty"`
+	NativeYoutube     bool                        `json:"native_youtube,omitempty"`
 }
 
 type streamOptions struct {
@@ -323,6 +325,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	keyRec, ok := s.authenticateBearer(r)
 	if !ok {
+		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "ROBIN_APIKEY_INVALID", "missing or invalid API key")
+		return
+	}
+	if keyRec.IsReadOnly() {
+		// 专用只读查询凭据不得执行推理。
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "ROBIN_APIKEY_INVALID", "missing or invalid API key")
 		return
 	}
@@ -372,6 +379,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeProtoError(w, err)
 		return
 	}
+	policy.SingleCall = req.ParallelToolCalls != nil && !*req.ParallelToolCalls
+
 	rf, err := toolproto.NormalizeResponseFormat(req.ResponseFormat)
 	if err != nil {
 		writeProtoError(w, err)
@@ -388,30 +397,40 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sysPrompt, fullPrompt, err := assembleTurnPrompt(chatMsgs, policy, rf)
+	if err := validateToolHistory(chatMsgs); err != nil {
+		writeProtoError(w, err)
+		return
+	}
+	sysPrompt, fullPrompt, err := assembleScopedPrompt(chatMsgs, policy, rf, len(imgs) == 0 && rf == nil && !req.NativeSearch && !req.NativeYoutube && s.Engine.Store.Settings().PrefixCacheEnabled)
 	if err != nil {
 		writeProtoError(w, err)
 		return
 	}
 
+	warnLongHistory(w, fullPrompt)
 	storeDisabled := req.Store != nil && !*req.Store
 	s.logInfo("OpenAI", "POST /v1/chat/completions model=%s stream=%v tools=%d key=%s", spec.ID, req.Stream, len(req.Tools), keyRec.Name)
+	usageStarted := s.nowFunc()
+	usageLogicalID := newLogicalRequestID()
 	turnReq := engine.TurnRequest{
-		OwnerID:        keyRec.ID,
-		Partition:      "chat",
-		SessionHint:    firstSessionHint(r, req.User),
-		Model:          spec.ID,
-		ThinkingLevel:  thinkLvl,
-		Messages:       chatMsgs,
-		SystemPrompt:   sysPrompt,
-		FullPrompt:     fullPrompt,
-		Images:         imgs,
-		Policy:         policy,
-		ResponseFormat: rf,
-		StoreDisabled:  storeDisabled,
-		NativeSearch:   req.NativeSearch,
-		NativeYoutube:  req.NativeYoutube,
-		RawBodyBytes:   int64(len(rawBody)),
+		OwnerID:                keyRec.ID,
+		Partition:              "chat",
+		SessionHint:            firstSessionHint(r, req.User),
+		MarkGenerating:         s.markGenerating,
+		OnConversationObserved: s.conversationObserver(),
+		Model:                  spec.ID,
+		ThinkingLevel:          thinkLvl,
+		Messages:               chatMsgs,
+		SystemPrompt:           sysPrompt,
+		FullPrompt:             fullPrompt,
+		Images:                 imgs,
+		Policy:                 policy,
+		ResponseFormat:         rf,
+		StoreDisabled:          storeDisabled,
+		NativeSearch:           req.NativeSearch,
+		NativeYoutube:          req.NativeYoutube,
+		RawBodyBytes:           int64(len(rawBody)),
+		StreamSingleCallProse:  allowOptimisticSingleCallStream(r.Header),
 	}
 
 	chatID := "chatcmpl-" + randHex(12)
@@ -442,6 +461,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			msg["tool_calls"] = res.ToolCalls
 		}
 		s.recordTurnUsage("openai", res)
+		s.recordTurnUsageV2(usage.OperationChatCompletions, turnReq, res, usageStarted, usageLogicalID)
 		s.logInfo("OpenAI", "chat non-stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v%s", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), kw.Committed(), formatAttrLog(res.Attribution))
 		writeJSON(kw, http.StatusOK, map[string]any{
 			"id":      chatID,
@@ -596,6 +616,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = sk.WriteChunk([]byte("data: [DONE]\n\n"))
 	s.recordTurnUsage("openai", res)
+	s.recordTurnUsageV2(usage.OperationChatCompletions, turnReq, res, usageStarted, usageLogicalID)
 	s.logInfo("OpenAI", "chat stream ok model=%s think=%d thoughts=%dB dur=%dms finish=%s calls=%d keepalive=%v%s", res.Model, res.EffectiveThinkingLevel, res.ThoughtBytes, time.Since(reqStart).Milliseconds(), res.FinishReason, len(res.ToolCalls), sk.KeepaliveFlushed(), formatAttrLog(res.Attribution))
 }
 
@@ -613,7 +634,14 @@ func normalizeChatMessages(raw []rawChatMessage, maxImages int) ([]cache.ChatMes
 		default:
 			return nil, nil, &toolproto.ProtoError{Code: "ROBIN_ROLE_UNSUPPORTED", Status: 400, Message: "unsupported role: " + role}
 		}
-		text, msgImgs, err := extractContentParts(rm.Content, role == "user", maxImages-len(images))
+		var text string
+		var msgImgs []*media.ImageInput
+		var err error
+		if role == "tool" {
+			text, msgImgs, err = extractToolOutput(rm.Content, maxImages-len(images))
+		} else {
+			text, msgImgs, err = extractContentParts(rm.Content, role == "user", maxImages-len(images))
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -647,7 +675,32 @@ func normalizeChatMessages(raw []rawChatMessage, maxImages int) ([]cache.ChatMes
 	return out, images, nil
 }
 
+func warnLongHistory(w http.ResponseWriter, prompt string) {
+	if len(prompt) >= cache.CompactThreshold {
+		w.Header().Set("X-Robin-Context-Advice", "compact-completed-turns")
+	}
+}
+
+func allowOptimisticSingleCallStream(headers http.Header) bool {
+	return strings.EqualFold(strings.TrimSpace(headers.Get("X-Robin-Stream-Single-Call")), "optimistic")
+}
+
 func extractContentParts(raw any, allowImages bool, remainingImageQuota int) (string, []*media.ImageInput, error) {
+	if parts, ok := raw.([]any); ok {
+		for _, part := range parts {
+			m, _ := part.(map[string]any)
+			if m["type"] == "input_file" || m["type"] == "file" {
+				if !allowImages {
+					return "", nil, &toolproto.ProtoError{Status: 400, Code: "ROBIN_FILE_ROLE_INVALID", Message: "files require user or tool messages"}
+				}
+				return extractToolOutput(raw, remainingImageQuota)
+			}
+		}
+	}
+	return extractBasicParts(raw, allowImages, remainingImageQuota)
+}
+
+func extractBasicParts(raw any, allowImages bool, remainingImageQuota int) (string, []*media.ImageInput, error) {
 	switch v := raw.(type) {
 	case nil:
 		return "", nil, nil
@@ -699,6 +752,9 @@ func extractContentParts(raw any, allowImages bool, remainingImageQuota int) (st
 }
 
 func assembleTurnPrompt(history []cache.ChatMessage, rules *toolproto.Policy, fmtSpec *toolproto.ResponseFormat) (string, string, error) {
+	return assembleScopedPrompt(history, rules, fmtSpec, false)
+}
+func assembleScopedPrompt(history []cache.ChatMessage, rules *toolproto.Policy, fmtSpec *toolproto.ResponseFormat, allowCursor bool) (string, string, error) {
 	var directives []string
 	var dialogue []string
 	for _, item := range history {
@@ -740,7 +796,7 @@ func assembleTurnPrompt(history []cache.ChatMessage, rules *toolproto.Policy, fm
 	if sysBlock != "" {
 		fullPrompt = "[System Instructions]\n" + sysBlock + "\n\n" + bodyBlock
 	}
-	if len(fullPrompt) > cache.MaxPromptBytes {
+	if len(fullPrompt) > cache.MaxPromptBytes && (!allowCursor || len(fullPrompt) > 2*cache.MaxPromptBytes) {
 		return "", "", &toolproto.ProtoError{Code: "ROBIN_PROMPT_OVERFLOW", Status: 413, Message: "prompt exceeds the context window limit"}
 	}
 	// 上游 Robin 的字段 29 对超长系统指令易截断或弱化，统一拼入主请求文本（字段 1）以确保完整可见。

@@ -57,10 +57,11 @@ type ModelCatalogSyncer struct {
 
 	url       string
 	cachePath string
-	dialer    *proxy.Dialer
-	httpCli   *http.Client // 可选注入（测试用）
-	syncMu    sync.Mutex
-	bgOnce    sync.Once
+	dialer     *proxy.Dialer
+	httpCli    *http.Client // 可选注入（测试用）
+	defaultCli *http.Client // 惰性创建的复用 HTTP 客户端，避免每次同步泄露 Transport
+	syncMu     sync.Mutex
+	bgOnce     sync.Once
 }
 
 // DefaultModelsURL 返回生效的远程 models.json 地址（环境变量 ROBIN_MODELS_URL 优先）。
@@ -209,11 +210,14 @@ func (c *ModelCatalogSyncer) SyncNow(ctx context.Context) (CatalogStatus, error)
 
 	cli := injectedCli
 	if cli == nil {
-		if c.dialer != nil {
-			cli = c.dialer.NewHTTPClient(modelsSyncTimeout, nil)
-		} else {
-			cli = &http.Client{Timeout: modelsSyncTimeout}
+		if c.defaultCli == nil {
+			if c.dialer != nil {
+				c.defaultCli = c.dialer.NewHTTPClient(modelsSyncTimeout, nil)
+			} else {
+				c.defaultCli = &http.Client{Timeout: modelsSyncTimeout}
+			}
 		}
+		cli = c.defaultCli
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, modelsSyncTimeout)

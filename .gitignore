@@ -1,14 +1,28 @@
 # Runtime state and secrets
 config.json
+state.json
 auths/
 data/
+private/
+.env
+*.key
+*.pem
+*.p12
+*.pfx
 *.log
 *.lock
+
+# Backups and temporary files
+*.bak
+*.backup
+*.tmp
+*.temp
+*~
 
 # Build outputs
 bin/
 dist/
-robin2api
+/robin2api
 *.exe
 *.zip
 *.apk
@@ -17,6 +31,8 @@ robin2api
 *.so
 *.test
 coverage.out
+__pycache__/
+*.pyc
 
 # Android build artifacts & local config
 android/.gradle/

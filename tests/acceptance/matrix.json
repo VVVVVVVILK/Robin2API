@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "plan_mapping_status": "provisional_contract_mapping",
+  "plan_source_note": "T01-T12 对应隔离验收矩阵的契约映射，PASS 仅来自实际行为测试结果。",
+  "fixtures": [
+    "../../docs/contracts/fixtures/usage-dual-key-timezone.json",
+    "../../docs/contracts/fixtures/quota-partial-unavailable.json",
+    "../../docs/contracts/fixtures/conversations-mixed-active-cache.json",
+    "../../docs/cc-switch/fixtures/cc-switch-cases.json"
+  ],
+  "rows": [
+    {
+      "id": "T01",
+      "title": "统一基线与 R 既有修复回归",
+      "acceptance": "旧全量测试通过；H1 条款确认、H2 候选持久化、H3 非流式晚到错误分别由行为断言覆盖，编译成功不计验收。",
+      "execution": "mixed",
+      "tests": [],
+      "commands": ["go test -count=1 -timeout=120s ./...", "go vet ./..."],
+      "preparation_status": "ready",
+      "blocked_reason": "R 的 H1-H3 合入后必须复跑对应反例；当前 ready 仅指基线命令可执行。"
+    },
+    {
+      "id": "T02",
+      "title": "统一用量事件、去重、时区与重启",
+      "acceptance": "同一逻辑成功仅计量一次，cached 不重复加入 total，双 Key 和 Asia/Shanghai 日界及重启 totals 与 fixture 一致。",
+      "execution": "mixed",
+      "tests": ["TestHarnessSyntheticFixtures"],
+      "commands": ["go test -count=1 -run TestUsageEventDedupAndTimezone ./docs/contracts"],
+      "preparation_status": "blocked",
+      "blocked_reason": "C/A 尚未提供真实事件投递与重启验收入口；fixture/模拟器自检不能替代产品验收。"
+    },
+    {
+      "id": "T03",
+      "title": "只读查询不计量与权限隔离",
+      "acceptance": "三类查询及额度查询不增加成功事件或推理调用；Key 之间不可串读，自报 scope 被拒绝，专用只读凭据不能推理或管理。",
+      "execution": "automatic",
+      "tests": ["TestLiveReadOnlyNoMeteringAndPermissionIsolation"],
+      "commands": ["go test -count=1 -tags=acceptance -run TestLiveReadOnlyNoMeteringAndPermissionIsolation ./tests/acceptance"],
+      "preparation_status": "blocked",
+      "blocked_reason": "D+A 查询路由和只读凭据 provisioning 尚未接线；require-wired 模式会将此缺口置为失败。"
+    },
+    {
+      "id": "T04",
+      "title": "额度 unknown、stale、部分失败与刷新",
+      "acceptance": "未知保持 null，旧快照不归零，刷新返回分项且 singleflight/并发上限生效；业务视图不泄露账号或其他 Key。",
+      "execution": "mixed",
+      "tests": ["TestLiveQuotaUnknownAndPartial", "TestHarnessFixtureBackedMockQuota"],
+      "commands": ["go test -count=1 -tags=acceptance -run TestLiveQuotaUnknownAndPartial ./tests/acceptance"],
+      "preparation_status": "blocked",
+      "blocked_reason": "D+A 额度路由未接线；确定性 singleflight 屏障仍需在隔离上游加入后可执行断言。"
+    },
+    {
+      "id": "T05",
+      "title": "旧数据迁移、清空、写失败与回退数据安全",
+      "acceptance": "迁移不翻倍，legacy_unassigned 不摊派；清空不影响额度/台账/审计；写失败不发布；旧版回退不覆盖高版本数据。",
+      "execution": "manual",
+      "tests": [],
+      "commands": ["docs/acceptance/resource-rollback.md 中的 RB-01 至 RB-06 隔离步骤"],
+      "preparation_status": "blocked",
+      "blocked_reason": "C 的 v2 文件、故障注入点和回退版本检测尚未提供；不伪造迁移或回退通过。"
+    },
+    {
+      "id": "T06",
+      "title": "默认开关与候选设置发布",
+      "acceptance": "所有新功能默认关闭；capabilities/历史查询/取消保留；设置写盘失败时内存、磁盘和后台任务均保持旧值。",
+      "execution": "mixed",
+      "tests": ["TestLiveDefaultSwitches"],
+      "commands": ["go test -count=1 -tags=acceptance -run TestLiveDefaultSwitches ./tests/acceptance"],
+      "preparation_status": "blocked",
+      "blocked_reason": "A 设置字段和路由未接线；持久化失败反例需 R/A 的隔离故障注入入口。"
+    },
+    {
+      "id": "T07",
+      "title": "对话归属、活跃保护与预览零删除",
+      "acceptance": "按账号+会话联合主键分类，手动/未知/活跃项不得成为候选，预览及能力探测的上游删除调用严格为零。",
+      "execution": "automatic",
+      "tests": ["TestLivePreviewZeroDeleteAndProtection"],
+      "commands": ["go test -count=1 -tags=acceptance -run TestLivePreviewZeroDeleteAndProtection ./tests/acceptance"],
+      "preparation_status": "blocked",
+      "blocked_reason": "F+A 预览路由和台账 seed 尚未接线；当前只有 fixture 分类基线自检。"
+    },
+    {
+      "id": "T08",
+      "title": "C2 all 服务端拒绝与管理台禁用",
+      "acceptance": "绕过 UI 直接请求 preview/jobs/retry 的 all 模式均返回 503 GEMINI_WEB_HISTORY_API_UNAVAILABLE，能力标志和 UI 均禁用。",
+      "execution": "mixed",
+      "tests": ["TestLiveC2ServerSideReject"],
+      "commands": ["go test -count=1 -tags=acceptance -run TestLiveC2ServerSideReject ./tests/acceptance"],
+      "preparation_status": "blocked",
+      "blocked_reason": "F+A 服务端路由未接线；G 管理台可执行入口仍需浏览器手工核验。"
+    },
+    {
+      "id": "T09",
+      "title": "清理任务确认、幂等与范围不扩大的重试",
+      "acceptance": "重复幂等请求返回原任务且不新增删除，不同正文冲突；retry 只含 failed_retryable 子集并生成独立预览。",
+      "execution": "automatic",
+      "tests": ["TestLiveJobIdempotencyCancelAndRetry"],
+      "commands": ["go test -count=1 -tags=acceptance -run TestLiveJobIdempotencyCancelAndRetry ./tests/acceptance"],
+      "preparation_status": "blocked",
+      "blocked_reason": "F+A 任务路由及可控 failed_retryable fixture 尚未提供；无候选时明确跳过而不是通过。"
+    },
+    {
+      "id": "T10",
+      "title": "取消、重启恢复与旧即时清理不重复",
+      "acceptance": "取消停止新派发且不撤销远端结果；重启未完成项转 needs_review；新旧即时清理路径对同一会话总计只发一次删除。",
+      "execution": "mixed",
+      "tests": ["TestLegacyImmediateCleanupSingleDelete", "TestLiveJobIdempotencyCancelAndRetry"],
+      "commands": ["go test -count=1 -run TestLegacyImmediateCleanupSingleDelete ./tests/acceptance", "docs/acceptance/resource-rollback.md 中的 RS-01 进程重启步骤"],
+      "preparation_status": "partial",
+      "blocked_reason": "旧即时删除可在当前基线实测；取消、真实进程重启和 needs_review 仍等待 F+A。"
+    },
+    {
+      "id": "T11",
+      "title": "管理台与 CC Switch 脱敏展示",
+      "acceptance": "unknown/null/stale/多窗口显示正确且不聚合伪造；任务不混淆 accepted/confirmed；目标 CC Switch 客户端未实测须保留标记。",
+      "execution": "mixed",
+      "tests": ["TestHarnessFixtureBackedMockQuota"],
+      "commands": ["node --test docs/cc-switch/adapter.test.cjs"],
+      "preparation_status": "partial",
+      "blocked_reason": "通用 JS 适配可测，但 G 页面、目标 CC Switch 版本/OS/供应商标识均未提供，必须手工或未验证。"
+    },
+    {
+      "id": "T12",
+      "title": "相同负载资源对比、256MiB 与回退",
+      "acceptance": "隔离 Linux ARM64/256MiB 下同负载比较基线与候选 RSS/P95/CPU/写盘，并同时通过回退数据检查；Windows 仅做功能检查。",
+      "execution": "mixed",
+      "tests": ["TestLiveResourceWorkload"],
+      "commands": ["bash tests/acceptance/resource_linux.sh", "go run ./tests/acceptance/cmd/resourcecompare -help"],
+      "preparation_status": "blocked",
+      "blocked_reason": "当前宿主为 Windows AMD64，且无隔离 Linux ARM64/256MiB 实测输入和已接线候选；禁止伪称实测。"
+    }
+  ]
+}

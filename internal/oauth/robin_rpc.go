@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -213,6 +214,16 @@ func (c *RobinRPCClient) unaryRPC(ctx context.Context, accessToken, rpcPath stri
 		return nil, resp.StatusCode, grpcStatus, flowErr("ROBIN_RPC_REJECTED", fmt.Sprintf("gRPC status %d", grpcStatus), http.StatusBadGateway)
 	}
 
+	// Check transport status separately from the unary response payload.
+	// No documented business payload proves the conversation disappeared.
+	if rpcPath == wire.RPCDeleteConversation {
+		media, _, parseErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		statuses := append(resp.Header.Values("Grpc-Status"), resp.Trailer.Values("Grpc-Status")...)
+		if parseErr != nil || (media != "application/grpc" && media != "application/grpc+proto") ||
+			len(statuses) != 1 || statuses[0] != "0" {
+			return nil, resp.StatusCode, grpcStatus, flowErr("ROBIN_RPC_BAD_BODY", "unverified delete response", http.StatusBadGateway)
+		}
+	}
 	dec := wire.NewStreamFrameDecoder(512 * 1024)
 	frames, err := dec.Feed(body)
 	if err != nil {
@@ -220,6 +231,15 @@ func (c *RobinRPCClient) unaryRPC(ctx context.Context, accessToken, rpcPath stri
 	}
 	if err := dec.Finish(); err != nil {
 		return nil, resp.StatusCode, grpcStatus, flowErr("ROBIN_RPC_BAD_BODY", err.Error(), http.StatusBadGateway)
+	}
+	if rpcPath == wire.RPCDeleteConversation {
+		if len(frames) != 1 {
+			return nil, resp.StatusCode, grpcStatus, flowErr("ROBIN_RPC_BAD_BODY", "expected one delete response frame", http.StatusBadGateway)
+		}
+		// Validate the protobuf envelope only. A well-formed response does not confirm deletion.
+		if _, err := wire.Parse(frames[0]); err != nil {
+			return nil, resp.StatusCode, grpcStatus, flowErr("ROBIN_RPC_BAD_BODY", "invalid delete response message", http.StatusBadGateway)
+		}
 	}
 	if len(frames) == 0 {
 		return nil, resp.StatusCode, grpcStatus, nil

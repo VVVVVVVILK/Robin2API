@@ -8,102 +8,40 @@ import (
 )
 
 var (
-	// keepaliveStartDelay is the silence threshold before flushing 200 keepalive headers.
-	// Fast 4xx/5xx failures finish well before this window and preserve their real HTTP status.
+	// keepaliveStartDelay is the silence threshold before flushing SSE keepalive headers.
+	// Non-streaming responses never use this timer and retain their final HTTP status.
 	keepaliveStartDelay = 15 * time.Second
 	// keepaliveInterval is the cadence of subsequent keepalive heartbeats while waiting on upstream.
 	keepaliveInterval = 10 * time.Second
 )
 
-// nonstreamKeepaliveWriter wraps an http.ResponseWriter for non-streaming JSON endpoints.
-// If upstream generation exceeds keepaliveStartDelay, it commits HTTP 200 with
-// Content-Type: application/json and flushes RFC 8259 leading "\n" bytes every keepaliveInterval
-// so reverse proxies (such as Cloudflare Tunnel ~100s zero-byte limit) never time out with 524.
+// nonstreamKeepaliveWriter preserves the existing handler interface without committing
+// a response while upstream is still running. Non-streaming callers receive the final
+// HTTP status; clients that need heartbeats should explicitly use SSE streaming.
 type nonstreamKeepaliveWriter struct {
-	w         http.ResponseWriter
-	flusher   http.Flusher
-	mu        sync.Mutex
-	timer     *time.Timer
-	committed bool
-	stopped   bool
+	w http.ResponseWriter
 }
 
 func newNonstreamKeepalive(w http.ResponseWriter) (*nonstreamKeepaliveWriter, func()) {
-	flusher, _ := w.(http.Flusher)
-	kw := &nonstreamKeepaliveWriter{
-		w:       w,
-		flusher: flusher,
-	}
-	if keepaliveStartDelay > 0 {
-		kw.mu.Lock()
-		kw.timer = time.AfterFunc(keepaliveStartDelay, kw.beat)
-		kw.mu.Unlock()
-	}
+	kw := &nonstreamKeepaliveWriter{w: w}
 	return kw, kw.Stop
 }
 
-func (kw *nonstreamKeepaliveWriter) beat() {
-	kw.mu.Lock()
-	defer kw.mu.Unlock()
-	if kw.stopped {
-		return
-	}
-	if !kw.committed {
-		h := kw.w.Header()
-		h.Set("Content-Type", "application/json; charset=utf-8")
-		h.Set("Cache-Control", "no-cache, no-store, no-transform")
-		h.Set("X-Accel-Buffering", "no")
-		h.Set("X-Robin-Keepalive", "1")
-		kw.w.WriteHeader(http.StatusOK)
-		kw.committed = true
-	}
-	if _, err := io.WriteString(kw.w, "\n"); err != nil {
-		kw.stopped = true
-		return
-	}
-	if kw.flusher != nil {
-		kw.flusher.Flush()
-	}
-	if kw.timer != nil && keepaliveInterval > 0 {
-		kw.timer.Reset(keepaliveInterval)
-	}
-}
-
-func (kw *nonstreamKeepaliveWriter) Stop() {
-	kw.mu.Lock()
-	kw.stopped = true
-	if kw.timer != nil {
-		kw.timer.Stop()
-	}
-	kw.mu.Unlock()
-}
+func (kw *nonstreamKeepaliveWriter) Stop() {}
 
 func (kw *nonstreamKeepaliveWriter) Committed() bool {
-	kw.mu.Lock()
-	defer kw.mu.Unlock()
-	return kw.committed
+	return false
 }
 
 func (kw *nonstreamKeepaliveWriter) Header() http.Header {
-	kw.Stop()
 	return kw.w.Header()
 }
 
 func (kw *nonstreamKeepaliveWriter) WriteHeader(status int) {
-	kw.mu.Lock()
-	kw.stopped = true
-	if kw.timer != nil {
-		kw.timer.Stop()
-	}
-	already := kw.committed
-	kw.mu.Unlock()
-	if !already {
-		kw.w.WriteHeader(status)
-	}
+	kw.w.WriteHeader(status)
 }
 
 func (kw *nonstreamKeepaliveWriter) Write(p []byte) (int, error) {
-	kw.Stop()
 	return kw.w.Write(p)
 }
 

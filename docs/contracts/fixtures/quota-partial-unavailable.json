@@ -1,0 +1,106 @@
+{
+  "synthetic": true,
+  "schema_version": 1,
+  "name": "partial-accounts-without-quota",
+  "now": "2026-12-22T04:10:00Z",
+  "cache_ttl_seconds": 300,
+  "accounts": [
+    {
+      "account_id": "acc_demo_a",
+      "state": "fresh",
+      "source": "provider",
+      "as_of": "2026-12-22T04:08:00Z",
+      "observed_at": "2026-12-22T04:08:01Z",
+      "last_attempt_at": "2026-12-22T04:08:01Z",
+      "last_success_at": "2026-12-22T04:08:01Z",
+      "stale": false,
+      "partial": false,
+      "windows": [
+        {
+          "window_id": "win_demo_5h",
+          "label": "合成 5 小时窗口",
+          "kind": "unknown",
+          "duration_seconds": null,
+          "unit": "percent",
+          "used_percent": null,
+          "remaining_percent": 62.5,
+          "used": null,
+          "remaining": null,
+          "total": null,
+          "reset_at": "2026-12-22T09:00:00Z",
+          "source": "provider",
+          "semantics": "confirmed"
+        }
+      ],
+      "last_error": null
+    },
+    {
+      "account_id": "acc_demo_b",
+      "state": "missing",
+      "source": "unknown",
+      "as_of": null,
+      "observed_at": null,
+      "last_attempt_at": "2026-12-22T04:09:00Z",
+      "last_success_at": null,
+      "stale": false,
+      "partial": true,
+      "windows": [],
+      "last_error": {
+        "code": "ROBIN_QUOTA_UNAVAILABLE",
+        "retryable": true
+      }
+    },
+    {
+      "account_id": "acc_demo_c",
+      "state": "stale",
+      "source": "passive",
+      "as_of": "2026-12-22T03:55:00Z",
+      "observed_at": "2026-12-22T04:09:30Z",
+      "last_attempt_at": "2026-12-22T04:09:30Z",
+      "last_success_at": "2026-12-22T03:55:00Z",
+      "stale": true,
+      "partial": true,
+      "windows": [
+        {
+          "window_id": "win_demo_unknown",
+          "label": "合成未知窗口",
+          "kind": "unknown",
+          "duration_seconds": null,
+          "unit": "unknown",
+          "used_percent": null,
+          "remaining_percent": null,
+          "used": null,
+          "remaining": null,
+          "total": null,
+          "reset_at": null,
+          "source": "passive",
+          "semantics": "unknown"
+        }
+      ],
+      "last_error": {
+        "code": "ROBIN_QUOTA_UNAVAILABLE",
+        "retryable": true
+      }
+    }
+  ],
+  "expected_admin": {
+    "partial": true,
+    "accounts_total": 3,
+    "fresh_accounts": 1,
+    "stale_accounts": 1,
+    "missing_accounts": 1
+  },
+  "expected_business": {
+    "scope": "shared_pool",
+    "state": "stale",
+    "source": "mixed",
+    "as_of": "2026-12-22T03:55:00Z",
+    "stale": true,
+    "partial": true,
+    "windows": [],
+    "aggregation": {
+      "performed": false,
+      "reason": "missing_account_and_unknown_semantics"
+    }
+  }
+}
