@@ -189,6 +189,38 @@ func (d *Dialer) ResolveProxy(scheme, targetHost, targetPort string, getenv func
 	}
 }
 
+// RedactProxyURL 对代理地址中嵌入的账号密码（userinfo）进行脱敏，防止日志或状态页泄露凭据。
+func RedactProxyURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	withScheme := s
+	hadScheme := strings.Contains(s, "://")
+	if !hadScheme {
+		withScheme = "http://" + s
+	}
+	u, err := url.Parse(withScheme)
+	if err != nil || u.User == nil {
+		return s
+	}
+	user := u.User.Username()
+	if _, hasPass := u.User.Password(); hasPass {
+		if user != "" {
+			u.User = url.UserPassword(user, "***")
+		} else {
+			u.User = url.User("***")
+		}
+	} else if user != "" {
+		u.User = url.User("***")
+	}
+	redacted := u.String()
+	if !hadScheme {
+		redacted = strings.TrimPrefix(redacted, "http://")
+	}
+	return redacted
+}
+
 // ActiveProxySummary returns a human-readable summary of the effective outbound proxy
 // (manual > environment > Windows system proxy > direct), evaluated dynamically on each call.
 func (d *Dialer) ActiveProxySummary() string {
@@ -196,18 +228,18 @@ func (d *Dialer) ActiveProxySummary() string {
 	explicit := d.explicitURL
 	d.mu.Unlock()
 	if explicit != "" {
-		return "手动代理 (" + explicit + ")"
+		return "手动代理 (" + RedactProxyURL(explicit) + ")"
 	}
 	if env := firstNonEmpty(
 		os.Getenv("HTTPS_PROXY"), os.Getenv("https_proxy"),
 		os.Getenv("HTTP_PROXY"), os.Getenv("http_proxy"),
 		os.Getenv("ALL_PROXY"), os.Getenv("all_proxy"),
 	); env != "" {
-		return "环境变量代理 (" + env + ")"
+		return "环境变量代理 (" + RedactProxyURL(env) + ")"
 	}
 	if sys := DetectSystemProxy("https", "oauth2.googleapis.com"); sys != "" {
 		d.flushIdleOnProxyChange(sys)
-		display := strings.TrimPrefix(sys, "http://")
+		display := strings.TrimPrefix(RedactProxyURL(sys), "http://")
 		return "自动跟随系统代理 (" + display + ")"
 	}
 	d.flushIdleOnProxyChange("")

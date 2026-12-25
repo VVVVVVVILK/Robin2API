@@ -228,6 +228,32 @@ func TestSOCKS5TunnelWithAuth(t *testing.T) {
 	}
 }
 
+func TestRedactProxyURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"http://127.0.0.1:7890", "http://127.0.0.1:7890"},
+		{"http://alice:secret123@127.0.0.1:7890", "http://alice:%2A%2A%2A@127.0.0.1:7890"},
+		{"socks5://bob:pw@10.0.0.2:1080", "socks5://bob:%2A%2A%2A@10.0.0.2:1080"},
+		{"user:pass@proxy.local:8080", "user:%2A%2A%2A@proxy.local:8080"},
+	}
+	for _, tc := range cases {
+		got := RedactProxyURL(tc.in)
+		if strings.Contains(got, "secret123") || strings.Contains(got, "pw@") || strings.Contains(got, "pass@") {
+			t.Fatalf("RedactProxyURL(%q) leaked credentials: %q", tc.in, got)
+		}
+		if got != tc.want {
+			t.Fatalf("RedactProxyURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	d := NewDialer("http://alice:secret123@127.0.0.1:7890")
+	if summary := d.ActiveProxySummary(); strings.Contains(summary, "secret123") {
+		t.Fatalf("ActiveProxySummary leaked password: %q", summary)
+	}
+}
+
 func strconvItoa(v int) string {
 	if v == 0 {
 		return "0"

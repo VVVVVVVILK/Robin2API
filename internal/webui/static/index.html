@@ -10,24 +10,25 @@
 </head>
 <body>
   <header class="top">
-    <nav class="nav" aria-label="主导航">
+    <nav class="nav" aria-label="主导航" data-i18n-aria="nav_aria">
       <a class="brand" href="#overview" id="brandLink">
         <span class="brand-icon" aria-hidden="true"></span>
         <span>ROBIN2API</span>
       </a>
       <div class="tab-bar" id="tabBar" hidden>
-        <button class="tab-btn active" data-tab="overview" type="button">系统概览</button>
-        <button class="tab-btn" data-tab="accounts" type="button">账号管理</button>
-        <button class="tab-btn" data-tab="models" type="button">模型列表</button>
-        <button class="tab-btn" data-tab="keys" type="button">API 密钥</button>
-        <button class="tab-btn" data-tab="logs" type="button">运行日志</button>
-        <button class="tab-btn" data-tab="settings" type="button">系统设置</button>
+        <button class="tab-btn active" data-tab="overview" data-i18n="tab_overview" type="button">系统概览</button>
+        <button class="tab-btn" data-tab="accounts" data-i18n="tab_accounts" type="button">账号管理</button>
+        <button class="tab-btn" data-tab="models" data-i18n="tab_models" type="button">模型列表</button>
+        <button class="tab-btn" data-tab="keys" data-i18n="tab_keys" type="button">API 密钥</button>
+        <button class="tab-btn" data-tab="logs" data-i18n="tab_logs" type="button">运行日志</button>
+        <button class="tab-btn" data-tab="settings" data-i18n="tab_settings" type="button">系统设置</button>
       </div>
       <div class="nav-right">
-        <button class="nav-update-pill" id="navUpdateBadge" type="button" hidden>发现新版</button>
+        <button class="nav-update-pill" id="navUpdateBadge" data-i18n="nav_update_badge" type="button" hidden>发现新版</button>
+        <button class="lang-switch" id="btnLangSwitch" type="button" title="切换界面语言为英文 (Switch to English)" aria-label="切换界面语言为英文 (Switch to English)">中文 / EN</button>
         <button class="theme-switch" id="btnThemeSwitch" type="button" title="当前主题：暖纸浅色（点击切换）" aria-label="切换界面主题">☀</button>
-        <span class="nav-pill" id="navVersion">v1.2.4</span>
-        <button class="nav-logout" id="btnLogout" type="button" hidden>退出</button>
+        <span class="nav-pill" id="navVersion">v1.3.0</span>
+        <button class="nav-logout" id="btnLogout" data-i18n="nav_logout" type="button" hidden>退出</button>
       </div>
     </nav>
   </header>
@@ -35,33 +36,36 @@
   <!-- 首次设置密码 / 管理员登录 -->
   <section class="login-stage" id="authView" hidden>
     <div class="login-card">
-      <span class="eyebrow"><i></i>ROBIN2API · VILK</span>
+      <div class="login-card-top">
+        <span class="eyebrow"><i></i>ROBIN2API · VILK</span>
+        <button class="lang-switch" id="btnLoginLangSwitch" type="button" title="切换界面语言为英文 (Switch to English)" aria-label="切换界面语言为英文 (Switch to English)">中文 / EN</button>
+      </div>
       <h1><span class="moon">ROBIN</span><span class="motel">2API</span></h1>
 
       <div id="setupBox" hidden>
-        <p class="login-sub">首次启动请先设置管理员密码（至少 6 位），设置完成后将自动进入控制台并保存在 <code>./data/state.json</code>。</p>
+        <p class="login-sub"><span data-i18n="setup_sub_prefix">首次启动请先设置管理员密码（至少 6 位），设置完成后将自动进入控制台并保存在 </span><code>./data/state.json</code><span data-i18n="setup_sub_suffix">。</span></p>
         <form id="setupForm" class="login-form">
           <div class="field-light">
-            <label for="setupPassword">设置管理员密码</label>
-            <input id="setupPassword" type="password" minlength="6" autocomplete="new-password" placeholder="请输入至少 6 位密码" required>
+            <label for="setupPassword" data-i18n="setup_pw_label">设置管理员密码</label>
+            <input id="setupPassword" type="password" minlength="6" autocomplete="new-password" placeholder="请输入至少 6 位密码" data-i18n-placeholder="setup_pw_ph" required>
           </div>
           <div class="field-light">
-            <label for="setupConfirm">确认管理员密码</label>
-            <input id="setupConfirm" type="password" minlength="6" autocomplete="new-password" placeholder="请再次输入密码" required>
+            <label for="setupConfirm" data-i18n="setup_confirm_label">确认管理员密码</label>
+            <input id="setupConfirm" type="password" minlength="6" autocomplete="new-password" placeholder="请再次输入密码" data-i18n-placeholder="setup_confirm_ph" required>
           </div>
           <p class="form-err" id="setupError" hidden></p>
-          <button class="btn-primary-full" type="submit">保存密码并进入控制台 ↗</button>
+          <button class="btn-primary-full" type="submit" data-i18n="setup_submit">保存密码并进入控制台 ↗</button>
         </form>
       </div>
 
       <div id="loginBox" hidden>
         <form id="loginForm" class="login-form">
           <div class="field-light">
-            <label for="loginPassword">管理员密码</label>
-            <input id="loginPassword" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required>
+            <label for="loginPassword" data-i18n="login_pw_label">管理员密码</label>
+            <input id="loginPassword" type="password" autocomplete="current-password" placeholder="请输入管理员密码" data-i18n-placeholder="login_pw_ph" required>
           </div>
           <p class="form-err" id="loginError" hidden></p>
-          <button class="btn-primary-full" type="submit">进入控制台 ↗</button>
+          <button class="btn-primary-full" type="submit" data-i18n="login_submit">进入控制台 ↗</button>
         </form>
       </div>
     </div>
@@ -71,8 +75,8 @@
   <main id="appView" hidden>
     <!-- 手机端 / Android WebView 发现新版轻量横幅 -->
     <div class="mobile-update-banner" id="mobileUpdateBanner" hidden>
-      <div class="mub-text" id="mobileUpdateText">发现新版本可用</div>
-      <button class="btn-mini-accent mub-btn" id="btnMobileUpdateView" type="button">查看更新</button>
+      <div class="mub-text" id="mobileUpdateText" data-i18n="mob_upd_default">发现新版本可用</div>
+      <button class="btn-mini-accent mub-btn" id="btnMobileUpdateView" data-i18n="mob_upd_btn" type="button">查看更新</button>
     </div>
 
     <!-- TAB 1: 系统概览（紧凑一屏全览） -->
@@ -80,13 +84,13 @@
       <div class="hero">
         <div class="hero-inner">
           <div class="hero-copy">
-            <span class="eyebrow"><i></i>支持 OpenAI / Anthropic / MCP</span>
+            <span class="eyebrow"><i></i><span data-i18n="hero_eyebrow">支持 OpenAI / Anthropic / MCP</span></span>
             <h1><span class="moon">ROBIN</span><span class="motel">2API</span></h1>
           </div>
           <div class="hero-orbital" aria-hidden="true">
             <div class="orbit"></div>
             <div class="moon-ball">
-              <span class="vacancy-stamp" id="heroStamp">待命中</span>
+              <span class="vacancy-stamp" id="heroStamp" data-i18n="hero_standby">待命中</span>
             </div>
             <div class="satellite"></div>
           </div>
@@ -96,18 +100,18 @@
       <div class="page-wrap ov-page-wrap">
         <div class="section-head ov-head">
           <div class="ov-title-row">
-            <h2>系统概览</h2>
+            <h2 data-i18n="ov_title">系统概览</h2>
             <div class="ov-sub-meta">
-              <span>监听 <strong id="ovListen">127.0.0.1:8787</strong></span>
+              <span><span data-i18n="ov_listen">监听</span> <strong id="ovListen">127.0.0.1:8787</strong></span>
               <span>·</span>
-              <span>已运行 <strong id="ovUptime">0秒</strong></span>
+              <span><span data-i18n="ov_uptime">已运行</span> <strong id="ovUptime">0秒</strong></span>
               <span>·</span>
-              <span>启动于 <strong id="ovStartedAt">-</strong></span>
+              <span><span data-i18n="ov_started">启动于</span> <strong id="ovStartedAt">-</strong></span>
             </div>
           </div>
           <div class="head-actions">
-            <button class="btn-outline btn-compact" id="btnOverviewRefresh" type="button">刷新数据 ↻</button>
-            <button class="btn-accent btn-compact" id="btnOverviewGoOAuth" type="button">+ 授权新账号 ↗</button>
+            <button class="btn-outline btn-compact" id="btnOverviewRefresh" data-i18n="ov_btn_refresh" type="button">刷新数据 ↻</button>
+            <button class="btn-accent btn-compact" id="btnOverviewGoOAuth" data-i18n="ov_btn_oauth" type="button">+ 授权新账号 ↗</button>
           </div>
         </div>
 
@@ -115,14 +119,14 @@
           <!-- 卡片 1: 账号池状态 -->
           <article class="ov-card">
             <div class="ov-card-head">
-              <h3>账号池状态</h3>
-              <span class="ov-card-tag">账号池</span>
+              <h3 data-i18n="ov_pool_title">账号池状态</h3>
+              <span class="ov-card-tag" data-i18n="ov_pool_tag">账号池</span>
             </div>
             <div class="ov-ready-big" id="ovReadyRatio">就绪 0 / 0</div>
 
             <div class="ov-prog-block">
               <div class="ov-prog-label">
-                <span>配额健康度 / 可用比例</span>
+                <span data-i18n="ov_health_label">配额健康度 / 可用比例</span>
                 <strong id="ovHealthPct">0%</strong>
               </div>
               <div class="ov-prog-track">
@@ -132,7 +136,7 @@
 
             <div class="ov-prog-block">
               <div class="ov-prog-label">
-                <span>并发槽位占用</span>
+                <span data-i18n="ov_conc_label">并发槽位占用</span>
                 <strong id="ovConcText">0 / 12</strong>
               </div>
               <div class="ov-prog-track">
@@ -142,41 +146,41 @@
             </div>
 
             <div class="ov-card-foot">
-              <span>已停用 <strong id="ovDisabledCount">0</strong></span>
-              <span>失效 / 需重登 <strong id="ovReconnectCount">0</strong></span>
+              <span><span data-i18n="ov_disabled">已停用</span> <strong id="ovDisabledCount">0</strong></span>
+              <span><span data-i18n="ov_reconnect">失效 / 需重登</span> <strong id="ovReconnectCount">0</strong></span>
             </div>
           </article>
 
           <!-- 卡片 2: 网关运行指标 -->
           <article class="ov-card">
             <div class="ov-card-head">
-              <h3>网关运行指标</h3>
-              <span class="ov-card-tag">运行指标</span>
+              <h3 data-i18n="ov_metrics_title">网关运行指标</h3>
+              <span class="ov-card-tag" data-i18n="ov_metrics_tag">运行指标</span>
             </div>
             <div class="ov-big-wrap">
-              <span class="ov-big-label">今日请求数</span>
+              <span class="ov-big-label" data-i18n="ov_today_reqs">今日请求数</span>
               <div class="ov-big-num" id="ovTodayRequests">0</div>
             </div>
             <div class="ov-kv-list">
               <div class="ov-kv-row">
-                <span>累计请求</span>
+                <span data-i18n="ov_total_reqs">累计请求</span>
                 <strong id="ovTotalRequests">0</strong>
               </div>
               <div class="ov-kv-row">
-                <span>可用模型数</span>
+                <span data-i18n="ov_avail_models">可用模型数</span>
                 <strong id="ovModels">0</strong>
               </div>
               <div class="ov-kv-row">
-                <span>密钥鉴权状态</span>
-                <strong id="ovAuthState">未开启</strong>
+                <span data-i18n="ov_auth_state">密钥鉴权状态</span>
+                <strong id="ovAuthState" data-i18n="ov_auth_off">未开启</strong>
               </div>
               <div class="ov-kv-row">
-                <span>多轮省流缓存</span>
-                <strong id="ovCache">已关闭</strong>
+                <span data-i18n="ov_cache_label">多轮省流缓存</span>
+                <strong id="ovCache" data-i18n="ov_cache_off">已关闭</strong>
               </div>
               <div class="ov-kv-row">
-                <span>全局代理状态</span>
-                <strong id="ovProxy">直连</strong>
+                <span data-i18n="ov_proxy_label">全局代理状态</span>
+                <strong id="ovProxy" data-i18n="ov_proxy_direct">直连</strong>
               </div>
             </div>
           </article>
@@ -184,13 +188,13 @@
           <!-- 卡片 3: 最近配额与异常监控 -->
           <article class="ov-card">
             <div class="ov-card-head">
-              <h3>最近配额与异常监控</h3>
-              <span class="ov-card-tag">实时监控</span>
+              <h3 data-i18n="ov_monitor_title">最近配额与异常监控</h3>
+              <span class="ov-card-tag" data-i18n="ov_monitor_tag">实时监控</span>
             </div>
             <div class="ov-stat-pills">
-              <span class="ov-pill err">错误 <strong id="ovErrCnt">0</strong></span>
-              <span class="ov-pill warn">警告 <strong id="ovWarnCnt">0</strong></span>
-              <span class="ov-pill">配额异常 <strong id="ovAbnormalCnt">0</strong></span>
+              <span class="ov-pill err"><span data-i18n="ov_err">错误</span> <strong id="ovErrCnt">0</strong></span>
+              <span class="ov-pill warn"><span data-i18n="ov_warn">警告</span> <strong id="ovWarnCnt">0</strong></span>
+              <span class="ov-pill"><span data-i18n="ov_abnormal">配额异常</span> <strong id="ovAbnormalCnt">0</strong></span>
             </div>
             <div class="quota-event-list" id="quotaEventList"></div>
           </article>
@@ -199,8 +203,8 @@
         <!-- 底部通栏卡片: 接口地址一览（两列紧凑网格） -->
         <section class="ov-endpoints-card">
           <div class="panel-head-row ov-ep-head">
-            <h3>接口地址一览</h3>
-            <span class="ov-ep-hint">点击右侧按钮即可一键复制对应接口地址</span>
+            <h3 data-i18n="ov_ep_title">接口地址一览</h3>
+            <span class="ov-ep-hint" data-i18n="ov_ep_hint">点击右侧按钮即可一键复制对应接口地址</span>
           </div>
           <div class="endpoint-list" id="endpointList"></div>
         </section>
@@ -209,75 +213,75 @@
         <section class="ov-endpoints-card usage-board-card" id="usageBoardCard">
           <div class="panel-head-row usage-head">
             <div>
-              <h3>Token 消耗统计</h3>
-              <span class="ov-ep-hint" id="usageSubHint">统计 OpenAI / Responses / Anthropic / MCP 成功调用估算 Token</span>
+              <h3 data-i18n="usage_title">Token 消耗统计</h3>
+              <span class="ov-ep-hint" id="usageSubHint" data-i18n="usage_hint">统计 OpenAI / Responses / Anthropic / MCP 成功调用估算 Token</span>
             </div>
             <div class="usage-controls">
               <div class="usage-days-pills" id="usageDaysPills">
-                <button class="lvl-btn active" data-days="7" type="button">7 天</button>
-                <button class="lvl-btn" data-days="14" type="button">14 天</button>
-                <button class="lvl-btn" data-days="30" type="button">30 天</button>
+                <button class="lvl-btn active" data-days="7" data-i18n="usage_days_7" type="button">7 天</button>
+                <button class="lvl-btn" data-days="14" data-i18n="usage_days_14" type="button">14 天</button>
+                <button class="lvl-btn" data-days="30" data-i18n="usage_days_30" type="button">30 天</button>
               </div>
-              <button class="btn-mini-badge" id="btnClearUsage" type="button">清空记录</button>
+              <button class="btn-mini-badge" id="btnClearUsage" data-i18n="usage_clear" type="button">清空记录</button>
             </div>
           </div>
 
           <div class="usage-kpi-grid">
             <div class="usage-kpi-card">
-              <span class="usage-kpi-label">总请求数</span>
+              <span class="usage-kpi-label" data-i18n="usage_kpi_reqs">总请求数</span>
               <strong class="usage-kpi-val" id="usageKpiReqs">0</strong>
-              <span class="usage-kpi-sub" id="usageKpiReqsSub">今日 0 次</span>
+              <span class="usage-kpi-sub" id="usageKpiReqsSub" data-i18n="usage_kpi_reqs_init">今日 0 次</span>
             </div>
             <div class="usage-kpi-card">
-              <span class="usage-kpi-label">输入 Token</span>
+              <span class="usage-kpi-label" data-i18n="usage_kpi_in">输入 Token</span>
               <strong class="usage-kpi-val" id="usageKpiIn">0</strong>
-              <span class="usage-kpi-sub" id="usageKpiInSub">累计 0</span>
+              <span class="usage-kpi-sub" id="usageKpiInSub" data-i18n="usage_kpi_in_init">累计 0</span>
             </div>
             <div class="usage-kpi-card">
-              <span class="usage-kpi-label">输出 Token</span>
+              <span class="usage-kpi-label" data-i18n="usage_kpi_out">输出 Token</span>
               <strong class="usage-kpi-val" id="usageKpiOut">0</strong>
-              <span class="usage-kpi-sub" id="usageKpiOutSub">总计 0</span>
+              <span class="usage-kpi-sub" id="usageKpiOutSub" data-i18n="usage_kpi_out_init">总计 0</span>
             </div>
             <div class="usage-kpi-card">
-              <span class="usage-kpi-label">缓存命中 Token</span>
+              <span class="usage-kpi-label" data-i18n="usage_kpi_cached">缓存命中 Token</span>
               <strong class="usage-kpi-val" id="usageKpiCached">0</strong>
-              <span class="usage-kpi-sub" id="usageKpiCachedSub">命中率 0.0%</span>
+              <span class="usage-kpi-sub" id="usageKpiCachedSub" data-i18n="usage_kpi_cached_init">命中率 0.0%</span>
             </div>
           </div>
 
           <div class="usage-viz-grid">
             <div class="usage-sub-box">
               <div class="usage-sub-head">
-                <strong>每日消耗趋势</strong>
+                <strong data-i18n="usage_daily_title">每日消耗趋势</strong>
                 <div class="usage-legend">
-                  <span class="ul-item"><i class="ul-dot in"></i>输入</span>
-                  <span class="ul-item"><i class="ul-dot out"></i>输出</span>
+                  <span class="ul-item"><i class="ul-dot in"></i><span data-i18n="usage_legend_in">输入</span></span>
+                  <span class="ul-item"><i class="ul-dot out"></i><span data-i18n="usage_legend_out">输出</span></span>
                 </div>
               </div>
               <div class="usage-chart-wrap" id="usageChartWrap">
-                <div class="usage-empty">暂无统计数据</div>
+                <div class="usage-empty" data-i18n="usage_empty_data">暂无统计数据</div>
               </div>
               <div class="usage-tooltip" id="usageTooltip" hidden></div>
             </div>
 
             <div class="usage-sub-box">
               <div class="usage-sub-head">
-                <strong>按模型消耗占比</strong>
+                <strong data-i18n="usage_model_title">按模型消耗占比</strong>
                 <span class="key-meta" id="usageModelCount">0 个模型</span>
               </div>
               <div class="usage-model-list" id="usageModelList">
-                <div class="usage-empty">暂无模型消耗记录</div>
+                <div class="usage-empty" data-i18n="usage_model_empty_init">暂无模型消耗记录</div>
               </div>
             </div>
           </div>
 
           <div class="usage-recent-box">
             <div class="usage-sub-head">
-              <strong>最近调用明细</strong>
-              <span class="key-meta" id="usageRecentCount">最多保留最近 50 条</span>
+              <strong data-i18n="usage_recent_title">最近调用明细</strong>
+              <span class="key-meta" id="usageRecentCount" data-i18n="usage_recent_cap">最多保留最近 50 条</span>
             </div>
             <div class="usage-recent-list" id="usageRecentList">
-              <div class="usage-empty">暂无调用明细</div>
+              <div class="usage-empty" data-i18n="usage_recent_empty_init">暂无调用明细</div>
             </div>
           </div>
         </section>
@@ -289,11 +293,11 @@
       <div class="page-wrap">
         <div class="section-head">
           <div>
-            <h2>账号管理</h2>
+            <h2 data-i18n="acc_title">账号管理</h2>
           </div>
           <div class="head-actions">
-            <button class="btn-accent" id="btnStartOAuthMain" type="button">+ 添加账号</button>
-            <button class="btn-outline" id="btnRefreshAllAccounts" type="button">刷新全部额度 ↻</button>
+            <button class="btn-accent" id="btnStartOAuthMain" data-i18n="acc_btn_add" type="button">+ 添加账号</button>
+            <button class="btn-outline" id="btnRefreshAllAccounts" data-i18n="acc_btn_refresh_all" type="button">刷新全部额度 ↻</button>
           </div>
         </div>
 
@@ -302,67 +306,67 @@
             <div class="account-grid" id="accountGrid"></div>
             <div class="empty-box" id="emptyAccounts" hidden>
               <div class="empty-icon">☾</div>
-              <h3>尚未接入 Google 账号</h3>
-              <p>点击「+ 添加账号」完成授权即可。</p>
+              <h3 data-i18n="acc_empty_title">尚未接入 Google 账号</h3>
+              <p data-i18n="acc_empty_desc">点击「+ 添加账号」完成授权即可。</p>
             </div>
           </div>
 
           <aside class="control-panel" id="controlPanel">
-            <span class="panel-kicker">账号操作台</span>
-            <h3 id="panelTitle">未选中账号</h3>
-            <p class="desc" id="panelSub">请从左侧点击任意账号卡片，查看详情、刷新配额、确认服务条款或进行对话测试。</p>
+            <span class="panel-kicker" data-i18n="acc_panel_kicker">账号操作台</span>
+            <h3 id="panelTitle" data-i18n="acc_panel_none">未选中账号</h3>
+            <p class="desc" id="panelSub" data-i18n="acc_panel_none_desc">请从左侧点击任意账号卡片，查看详情、刷新配额、确认服务条款或进行对话测试。</p>
 
             <div id="panelAccountControls" hidden>
               <div class="panel-meta-row">
-                <span>订阅等级</span>
+                <span data-i18n="acc_panel_tier">订阅等级</span>
                 <strong id="panelTier">未检测</strong>
               </div>
               <div class="panel-meta-row">
-                <span>主服务条款</span>
+                <span data-i18n="acc_panel_terms">主服务条款</span>
                 <strong id="panelTerms">未检测</strong>
               </div>
               <div class="panel-meta-row">
-                <span>配额摘要</span>
+                <span data-i18n="acc_panel_quota">配额摘要</span>
                 <strong id="panelQuota">未探测</strong>
               </div>
 
               <div class="form-field">
-                <label for="editLabelInput">备注名称</label>
+                <label for="editLabelInput" data-i18n="acc_label_field">备注名称</label>
                 <div class="inline-edit">
-                  <input id="editLabelInput" type="text" maxlength="64" placeholder="输入账号备注名">
-                  <button class="btn-mini-accent" id="btnSaveLabel" type="button">保存</button>
+                  <input id="editLabelInput" type="text" maxlength="64" placeholder="输入账号备注名" data-i18n-placeholder="acc_label_ph">
+                  <button class="btn-mini-accent" id="btnSaveLabel" data-i18n="btn_save" type="button">保存</button>
                 </div>
               </div>
 
               <div class="panel-actions-grid">
-                <button class="btn-panel-outline" id="btnToggleEnable" type="button">暂停账号</button>
-                <button class="btn-panel-outline" id="btnRefreshAccount" type="button">单号测活与配额</button>
-                <button class="btn-panel-outline" id="btnAcceptTerms" type="button">确认服务条款</button>
-                <button class="btn-panel-outline" id="btnReconnect" type="button">重新登录授权</button>
+                <button class="btn-panel-outline" id="btnToggleEnable" data-i18n="acc_btn_pause" type="button">暂停账号</button>
+                <button class="btn-panel-outline" id="btnRefreshAccount" data-i18n="acc_btn_probe" type="button">单号测活与配额</button>
+                <button class="btn-panel-outline" id="btnAcceptTerms" data-i18n="acc_btn_terms" type="button">确认服务条款</button>
+                <button class="btn-panel-outline" id="btnReconnect" data-i18n="acc_btn_reconnect" type="button">重新登录授权</button>
               </div>
 
               <div class="form-field">
-                <label for="testModelSelect">快速对话测试</label>
+                <label for="testModelSelect" data-i18n="acc_quick_test">快速对话测试</label>
                 <select id="testModelSelect">
-                  <option value="gemini-neon">gemini-neon（主力均衡）</option>
-                  <option value="gemini-carbon">gemini-carbon（深度推理）</option>
-                  <option value="gemini-helium">gemini-helium（日常主力）</option>
-                  <option value="gemini-flash-lite">gemini-flash-lite（极速响应）</option>
-                  <option value="gemini-auto">gemini-auto（自动选择）</option>
+                  <option value="gemini-neon">gemini-neon</option>
+                  <option value="gemini-carbon">gemini-carbon</option>
+                  <option value="gemini-helium">gemini-helium</option>
+                  <option value="gemini-flash-lite">gemini-flash-lite</option>
+                  <option value="gemini-auto">gemini-auto</option>
                 </select>
                 <div class="inline-edit">
-                  <input id="testPromptInput" type="text" value="请只回复正常两个字" placeholder="输入测试内容">
-                  <button class="btn-mini-accent" id="btnRunTest" type="button">发送</button>
+                  <input id="testPromptInput" type="text" value="请只回复正常两个字" placeholder="输入测试内容" data-i18n-placeholder="acc_test_ph">
+                  <button class="btn-mini-accent" id="btnRunTest" data-i18n="btn_send" type="button">发送</button>
                 </div>
                 <pre class="test-output" id="testOutput" hidden></pre>
               </div>
 
-              <button class="btn-panel-danger" id="btnDeleteAccount" type="button">删除此账号</button>
+              <button class="btn-panel-danger" id="btnDeleteAccount" data-i18n="acc_btn_delete" type="button">删除此账号</button>
             </div>
 
             <div class="panel-divider"></div>
-            <button class="submit-book" id="btnNewOAuthPanel" type="button">新增 Google 账号授权 ↗</button>
-            <p class="fine">点击后在浏览器登录 Google，把跳转后的完整地址栏链接粘贴回来即可完成添加。</p>
+            <button class="submit-book" id="btnNewOAuthPanel" data-i18n="acc_btn_new_oauth" type="button">新增 Google 账号授权 ↗</button>
+            <p class="fine" data-i18n="acc_panel_fine">点击后在浏览器登录 Google，把跳转后的完整地址栏链接粘贴回来即可完成添加。</p>
           </aside>
         </div>
       </div>
@@ -373,22 +377,22 @@
       <div class="page-wrap">
         <div class="section-head">
           <div>
-            <h2>模型列表</h2>
-            <p class="section-sub">支持通过控制台下拉框、请求参数 <code>reasoning_effort</code> / <code>thinking_level</code> 或「模型名@档位」指定思考强度（上游「中 / 高」均映射为扩展思考档 2）。</p>
+            <h2 data-i18n="mod_title">模型列表</h2>
+            <p class="section-sub"><span data-i18n="mod_sub_1">支持通过控制台下拉框、请求参数 </span><code>reasoning_effort</code><span data-i18n="mod_sub_2"> / </span><code>thinking_level</code><span data-i18n="mod_sub_3"> 或「模型名@档位」指定思考强度（上游「中 / 高」均映射为扩展思考档 2）。</span></p>
             <p class="catalog-sync-meta" id="catalogSyncMeta">目录来源：内置默认</p>
           </div>
           <div class="head-actions">
-            <button class="btn-outline" id="btnSyncModels" type="button">同步模型 ⇣</button>
-            <button class="btn-accent" id="btnRefreshModels" type="button">刷新模型目录 ↻</button>
+            <button class="btn-outline" id="btnSyncModels" data-i18n="mod_btn_sync" type="button">同步模型 ⇣</button>
+            <button class="btn-accent" id="btnRefreshModels" data-i18n="mod_btn_refresh" type="button">刷新模型目录 ↻</button>
           </div>
         </div>
 
         <div class="empty-box" id="emptyModels" hidden>
           <div class="empty-icon">✦</div>
-          <h3>当前暂无可用模型</h3>
-          <p>请先在「账号管理」中登录并启用至少一个有效的 Google 账号，再点击右上角「刷新模型目录 ↻」。</p>
+          <h3 data-i18n="mod_empty_title">当前暂无可用模型</h3>
+          <p data-i18n="mod_empty_desc">请先在「账号管理」中登录并启用至少一个有效的 Google 账号，再点击右上角「刷新模型目录 ↻」。</p>
           <div style="margin-top:16px">
-            <button class="btn-accent" id="btnModelsGoAccounts" type="button">前往账号管理 ↗</button>
+            <button class="btn-accent" id="btnModelsGoAccounts" data-i18n="mod_empty_btn" type="button">前往账号管理 ↗</button>
           </div>
         </div>
 
@@ -397,11 +401,11 @@
         <!-- 自定义模型别名映射 -->
         <div class="panel-surface alias-panel" id="aliasPanel">
           <div class="panel-head-row">
-            <h3>自定义模型别名映射</h3>
-            <span class="key-meta">可将任意客户端模型名（如 <code>gpt-4o</code>）映射到当前可用的 Gemini 模型</span>
+            <h3 data-i18n="mod_alias_title">自定义模型别名映射</h3>
+            <span class="key-meta"><span data-i18n="mod_alias_hint_1">可将任意客户端模型名（如 </span><code>gpt-4o</code><span data-i18n="mod_alias_hint_2">）映射到当前可用的 Gemini 模型</span></span>
           </div>
           <div class="alias-form">
-            <input id="aliasFromInput" type="text" maxlength="64" placeholder="客户端请求名，例如 gpt-4o">
+            <input id="aliasFromInput" type="text" maxlength="64" placeholder="客户端请求名，例如 gpt-4o" data-i18n-placeholder="mod_alias_ph">
             <select id="aliasToSelect">
               <option value="gemini-neon">→ gemini-neon</option>
               <option value="gemini-carbon">→ gemini-carbon</option>
@@ -409,7 +413,7 @@
               <option value="gemini-flash-lite">→ gemini-flash-lite</option>
               <option value="gemini-auto">→ gemini-auto</option>
             </select>
-            <button class="btn-accent" id="btnAddAlias" type="button">添加别名</button>
+            <button class="btn-accent" id="btnAddAlias" data-i18n="mod_alias_add" type="button">添加别名</button>
           </div>
           <div class="alias-list" id="aliasList"></div>
         </div>
@@ -420,10 +424,10 @@
     <section class="tab-panel" id="tab-keys" hidden>
       <div class="page-wrap">
         <div class="section-head">
-          <h2>API 密钥</h2>
+          <h2 data-i18n="key_title">API 密钥</h2>
           <div class="key-create-bar">
-            <input id="newKeyName" type="text" maxlength="64" placeholder="输入备注，留空默认「默认密钥」">
-            <button class="btn-accent" id="btnCreateKey" type="button">签发新密钥 ↗</button>
+            <input id="newKeyName" type="text" maxlength="64" placeholder="输入备注，留空默认「默认密钥」" data-i18n-placeholder="key_name_ph">
+            <button class="btn-accent" id="btnCreateKey" data-i18n="key_btn_create" type="button">签发新密钥 ↗</button>
           </div>
         </div>
         <div class="keys-list" id="keysList"></div>
@@ -434,46 +438,46 @@
     <section class="tab-panel" id="tab-logs" hidden>
       <div class="page-wrap">
         <div class="section-head">
-          <h2>运行日志</h2>
+          <h2 data-i18n="log_title">运行日志</h2>
           <div class="log-controls">
             <div class="level-pills" id="logLevelPills">
-              <button class="lvl-btn active" data-level="ALL" type="button">全部</button>
-              <button class="lvl-btn" data-level="DEBUG" type="button">调试</button>
-              <button class="lvl-btn" data-level="INFO" type="button">信息</button>
-              <button class="lvl-btn" data-level="WARN" type="button">警告</button>
-              <button class="lvl-btn" data-level="ERROR" type="button">错误</button>
+              <button class="lvl-btn active" data-level="ALL" data-i18n="log_lvl_all" type="button">全部</button>
+              <button class="lvl-btn" data-level="DEBUG" data-i18n="log_lvl_debug" type="button">调试</button>
+              <button class="lvl-btn" data-level="INFO" data-i18n="log_lvl_info" type="button">信息</button>
+              <button class="lvl-btn" data-level="WARN" data-i18n="log_lvl_warn" type="button">警告</button>
+              <button class="lvl-btn" data-level="ERROR" data-i18n="log_lvl_error" type="button">错误</button>
             </div>
-            <input id="logSearchInput" type="text" placeholder="输入关键词搜索日志...">
+            <input id="logSearchInput" type="text" placeholder="输入关键词搜索日志..." data-i18n-placeholder="log_search_ph">
             <label class="auto-refresh-lbl">
               <input id="logAutoRefresh" type="checkbox" checked>
-              <span>自动刷新</span>
+              <span data-i18n="log_auto_refresh">自动刷新</span>
             </label>
-            <button class="btn-outline" id="btnRefreshLogs" type="button">刷新</button>
-            <button class="btn-badge" id="btnClearLogs" type="button">清空</button>
+            <button class="btn-outline" id="btnRefreshLogs" data-i18n="log_btn_refresh" type="button">刷新</button>
+            <button class="btn-badge" id="btnClearLogs" data-i18n="log_btn_clear" type="button">清空</button>
           </div>
         </div>
         <div class="log-terminal" id="logTerminal"></div>
       </div>
     </section>
 
-    <!-- TAB 6: 系统设置（全大白话中文） -->
+    <!-- TAB 6: 系统设置 -->
     <section class="tab-panel" id="tab-settings" hidden>
       <div class="page-wrap">
         <div class="section-head">
-          <h2>系统设置</h2>
-          <button class="btn-accent" id="btnSaveSettings" type="button">保存并立即生效 ✦</button>
+          <h2 data-i18n="set_title">系统设置</h2>
+          <button class="btn-accent" id="btnSaveSettings" data-i18n="set_btn_save" type="button">保存并立即生效 ✦</button>
         </div>
 
         <div class="settings-grid">
           <article class="panel-surface set-card">
             <span class="set-icon">◉</span>
-            <h3>多轮对话省流缓存</h3>
-            <p>开启后多轮对话只发新消息，大幅节省账号周额度并加快回复速度（兼容各类客户端工具调用）。</p>
+            <h3 data-i18n="set_cache_title">多轮对话省流缓存</h3>
+            <p data-i18n="set_cache_desc">开启后多轮对话只发新消息，大幅节省账号周额度并加快回复速度（兼容各类客户端工具调用）。</p>
             <label class="toggle-row">
               <input id="setPrefixCache" type="checkbox">
-              <span>开启多轮对话省流缓存</span>
+              <span data-i18n="set_cache_toggle">开启多轮对话省流缓存</span>
             </label>
-            <div class="set-warning-box" role="alert">
+            <div class="set-warning-box" role="alert" data-i18n="set_cache_warn">
               警告：玩酒馆（SillyTavern）切勿开启！开启后聊天记录不会自动删除，且极易引发串上下文、截断或报错；仅限跑代码多轮任务按需尝试（默认关闭）。硬要开启的后果自负，出任何问题请勿反馈或询问作者。
             </div>
             <div class="stat-note" id="cacheStatsNote">命中 0 次 · 缓存会话 0 条 · 节省 0 KB</div>
@@ -481,29 +485,29 @@
 
           <article class="panel-surface set-card">
             <span class="set-icon">✦</span>
-            <h3>并发排队控制</h3>
-            <p>超过最大并发时自动排队等待；等待超时填 0 表示队列满时直接提示繁忙。</p>
+            <h3 data-i18n="set_conc_title">并发排队控制</h3>
+            <p data-i18n="set_conc_desc">超过最大并发时自动排队等待；等待超时填 0 表示队列满时直接提示繁忙。</p>
             <div class="set-pair">
-              <label>最大并发数 <input id="setMaxConc" type="number" min="1" max="128"></label>
-              <label>等待超时（秒） <input id="setQueueWait" type="number" min="0" max="90" step="1"></label>
-              <label>最大排队人数 <input id="setQueuePending" type="number" min="1" max="32"></label>
+              <label><span data-i18n="set_max_conc">最大并发数</span> <input id="setMaxConc" type="number" min="1" max="128"></label>
+              <label><span data-i18n="set_queue_wait">等待超时（秒）</span> <input id="setQueueWait" type="number" min="0" max="90" step="1"></label>
+              <label><span data-i18n="set_queue_pending">最大排队人数</span> <input id="setQueuePending" type="number" min="1" max="32"></label>
             </div>
           </article>
 
           <article class="panel-surface set-card">
             <span class="set-icon">☄</span>
-            <h3>限流自动重试次数</h3>
-            <p>遇到上游临时限流时自动等待重试的次数（0～2 次）；额度真正耗尽时不会盲目重试。</p>
+            <h3 data-i18n="set_retry_title">限流自动重试次数</h3>
+            <p data-i18n="set_retry_desc">遇到上游临时限流时自动等待重试的次数（0～2 次）；额度真正耗尽时不会盲目重试。</p>
             <div class="set-pair">
-              <label>自动重试次数（0～2） <input id="setBackoff" type="number" min="0" max="2"></label>
-              <label>正文静默收尾（秒） <input id="setPostTextIdleGrace" type="number" min="3" max="120" step="1"></label>
-              <label>单次最大图片数 <input id="setMaxImages" type="number" min="0" max="256"></label>
-              <label>运行日志级别
+              <label><span data-i18n="set_backoff">自动重试次数（0～2）</span> <input id="setBackoff" type="number" min="0" max="2"></label>
+              <label><span data-i18n="set_idle_grace">正文静默收尾（秒）</span> <input id="setPostTextIdleGrace" type="number" min="3" max="120" step="1"></label>
+              <label><span data-i18n="set_max_images">单次最大图片数</span> <input id="setMaxImages" type="number" min="0" max="256"></label>
+              <label><span data-i18n="set_log_level">运行日志级别</span>
                 <select id="setLogLevel">
-                  <option value="debug">调试 (debug)</option>
-                  <option value="info">信息 (info)</option>
-                  <option value="warn">警告 (warn)</option>
-                  <option value="error">错误 (error)</option>
+                  <option value="debug" data-i18n="set_log_opt_debug">调试 (debug)</option>
+                  <option value="info" data-i18n="set_log_opt_info">信息 (info)</option>
+                  <option value="warn" data-i18n="set_log_opt_warn">警告 (warn)</option>
+                  <option value="error" data-i18n="set_log_opt_error">错误 (error)</option>
                 </select>
               </label>
             </div>
@@ -511,12 +515,12 @@
 
           <article class="panel-surface set-card">
             <span class="set-icon">⌁</span>
-            <h3>网络代理与测速</h3>
-            <p>支持 <code>http://</code>、<code>https://</code> 与 <code>socks5://</code> 代理地址，留空则沿用系统网络设置。</p>
+            <h3 data-i18n="set_proxy_title">网络代理与测速</h3>
+            <p><span data-i18n="set_proxy_desc_1">支持 </span><code>http://</code><span data-i18n="set_proxy_desc_2">、</span><code>https://</code><span data-i18n="set_proxy_desc_3"> 与 </span><code>socks5://</code><span data-i18n="set_proxy_desc_4"> 代理地址，留空则沿用系统网络设置。</span></p>
             <div class="set-pair">
-              <label>出站代理地址 <input id="setProxy" type="text" placeholder="例如 http://127.0.0.1:7890 或 socks5://..."></label>
+              <label><span data-i18n="set_proxy_label">出站代理地址</span> <input id="setProxy" type="text" placeholder="例如 http://127.0.0.1:7890 或 socks5://..." data-i18n-placeholder="set_proxy_ph"></label>
             </div>
-            <button class="btn-mini-accent proxy-test-btn" id="btnTestProxy" type="button">一键测速 / 测活 ↗</button>
+            <button class="btn-mini-accent proxy-test-btn" id="btnTestProxy" data-i18n="set_proxy_btn" type="button">一键测速 / 测活 ↗</button>
             <div class="stat-note" id="proxyTestResult"></div>
           </article>
         </div>
@@ -525,91 +529,92 @@
         <div class="panel-surface pw-card update-settings-card">
           <div class="update-settings-head">
             <div>
-              <h3>软件版本与更新检查</h3>
-              <p class="key-meta">当前版本：<strong id="setCurrentVersion">v1.2.4</strong> · <span id="updateCheckMeta">尚未检查更新</span></p>
+              <h3 data-i18n="set_upd_title">软件版本与更新检查</h3>
+              <p class="key-meta"><span data-i18n="set_upd_cur">当前版本：</span><strong id="setCurrentVersion">v1.3.0</strong> · <span id="updateCheckMeta" data-i18n="set_upd_not_checked">尚未检查更新</span></p>
             </div>
             <div class="update-settings-actions">
-              <button class="btn-outline" id="btnCheckUpdate" type="button">检查更新 ↻</button>
-              <button class="btn-accent" id="btnOpenUpdateModal" type="button" hidden>查看新版本 ↗</button>
+              <button class="btn-outline" id="btnCheckUpdate" data-i18n="set_upd_btn_check" type="button">检查更新 ↻</button>
+              <button class="btn-accent" id="btnOpenUpdateModal" data-i18n="set_upd_btn_view" type="button" hidden>查看新版本 ↗</button>
             </div>
           </div>
         </div>
 
         <div class="panel-surface pw-card">
-          <h3>修改管理员登录密码</h3>
+          <h3 data-i18n="set_pw_title">修改管理员登录密码</h3>
           <form id="changePwForm" class="pw-grid">
             <div class="field-light">
-              <label for="curPwInput">当前密码</label>
+              <label for="curPwInput" data-i18n="set_pw_cur">当前密码</label>
               <input id="curPwInput" type="password" required>
             </div>
             <div class="field-light">
-              <label for="newPwInput">新密码（至少 6 位）</label>
+              <label for="newPwInput" data-i18n="set_pw_new">新密码（至少 6 位）</label>
               <input id="newPwInput" type="password" minlength="6" required>
             </div>
             <div class="field-light">
-              <label for="confirmPwInput">确认新密码</label>
+              <label for="confirmPwInput" data-i18n="set_pw_confirm">确认新密码</label>
               <input id="confirmPwInput" type="password" minlength="6" required>
             </div>
-            <button class="btn-accent" type="submit">更新密码 ✦</button>
+            <button class="btn-accent" type="submit" data-i18n="set_pw_submit">更新密码 ✦</button>
           </form>
         </div>
 
         <div class="panel-surface mobile-app-card" id="mobileAppCard">
-          <h3>界面与登录</h3>
+          <h3 data-i18n="set_mob_title">界面与登录</h3>
           <div class="mobile-app-actions">
             <button class="btn-outline" id="btnMobileThemeSwitch" type="button">☀ 切换主题（暖纸浅色）</button>
-            <button class="btn-badge" id="btnMobileLogout" type="button">退出管理台登录</button>
+            <button class="btn-outline" id="btnMobileLangSwitch" type="button">🌐 语言：简体中文（切换 EN）</button>
+            <button class="btn-badge" id="btnMobileLogout" data-i18n="set_mob_logout" type="button">退出管理台登录</button>
           </div>
         </div>
       </div>
     </section>
 
     <footer class="footer">
-      <span>ROBIN2API © 2026 VILK · MIT 开源协议</span>
+      <span data-i18n="footer_copy">ROBIN2API © 2026 VILK · MIT 开源协议</span>
       <span>ROBIN2API</span>
     </footer>
   </main>
 
   <!-- 手机端 / Android App 固定底部导航栏 -->
-  <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="移动端主导航" hidden>
+  <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="移动端主导航" data-i18n-aria="nav_mobile_aria" hidden>
     <button class="mb-tab active" data-tab="overview" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="5" rx="1"/><rect x="13" y="10" width="8" height="11" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/></svg>
-      <span>概览</span>
+      <span data-i18n="mb_overview">概览</span>
     </button>
     <button class="mb-tab" data-tab="accounts" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg>
-      <span>账号</span>
+      <span data-i18n="mb_accounts">账号</span>
     </button>
     <button class="mb-tab" data-tab="models" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,3 21,8 12,13 3,8"/><polyline points="3,13 12,18 21,13"/><polyline points="3,17 12,22 21,17"/></svg>
-      <span>模型</span>
+      <span data-i18n="mb_models">模型</span>
     </button>
     <button class="mb-tab" data-tab="keys" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="14" r="4"/><path d="M11.5 11.5L20 3M17 6l3 3M14.5 8.5l2.5 2.5"/></svg>
-      <span>密钥</span>
+      <span data-i18n="mb_keys">密钥</span>
     </button>
     <button class="mb-tab" data-tab="logs" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><polyline points="7,9 10,12 7,15"/><line x1="12" y1="15" x2="17" y2="15"/></svg>
-      <span>日志</span>
+      <span data-i18n="mb_logs">日志</span>
     </button>
     <button class="mb-tab" data-tab="settings" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
-      <span>设置</span>
+      <span data-i18n="mb_settings">设置</span>
     </button>
   </nav>
 
   <!-- 弹窗：新签发 API 密钥 -->
   <dialog id="keyTicketDialog">
     <div class="ticket">
-      <button class="dialog-close-x" id="btnKeyDialogX" type="button" aria-label="关闭弹窗">×</button>
+      <button class="dialog-close-x" id="btnKeyDialogX" type="button" aria-label="关闭弹窗" data-i18n-aria="close_dialog_aria">×</button>
       <div class="ticket-icon">✦</div>
-      <h2>API 密钥已签发</h2>
-      <p id="keyTicketMeta">密钥仅显示这一次，请立即复制并妥善保存。</p>
+      <h2 data-i18n="key_dlg_title">API 密钥已签发</h2>
+      <p id="keyTicketMeta" data-i18n="key_dlg_meta_init">密钥仅显示这一次，请立即复制并妥善保存。</p>
       <div class="code" id="keyTicketValue">vk-000000</div>
       <div class="ticket-actions">
-        <button class="btn-accent" id="btnCopyKey" type="button">复制密钥</button>
-        <button class="btn-outline" id="btnCopyKeySnippet" type="button">复制 Claude Code 配置</button>
-        <button class="close-ticket" id="btnCloseKeyTicket" type="button">我已保存 ✦</button>
+        <button class="btn-accent" id="btnCopyKey" data-i18n="key_btn_copy" type="button">复制密钥</button>
+        <button class="btn-outline" id="btnCopyKeySnippet" data-i18n="key_dlg_copy_claude" type="button">复制 Claude Code 配置</button>
+        <button class="close-ticket" id="btnCloseKeyTicket" data-i18n="key_dlg_done" type="button">我已保存 ✦</button>
       </div>
     </div>
   </dialog>
@@ -617,21 +622,21 @@
   <!-- 弹窗：Google 账号手动粘贴回调授权 -->
   <dialog id="oauthTicketDialog">
     <div class="ticket">
-      <button class="dialog-close-x" id="btnOAuthDialogX" type="button" aria-label="关闭弹窗">×</button>
+      <button class="dialog-close-x" id="btnOAuthDialogX" type="button" aria-label="关闭弹窗" data-i18n-aria="close_dialog_aria">×</button>
       <div class="ticket-icon">☾</div>
-      <h2 id="oauthTicketTitle">Google 账号授权</h2>
-      <p id="oauthTicketStatus">步骤 1：点击下方按钮在浏览器完成 Google 登录（跳转后浏览器显示无法访问属正常现象）。</p>
+      <h2 id="oauthTicketTitle" data-i18n="oauth_title">Google 账号授权</h2>
+      <p id="oauthTicketStatus" data-i18n="oauth_status_init">步骤 1：点击下方按钮在浏览器完成 Google 登录（跳转后浏览器显示无法访问属正常现象）。</p>
       <div class="code code-url" id="oauthAuthUrlDisplay">正在生成授权链接...</div>
       <div class="ticket-actions">
-        <a class="btn-accent" id="oauthOpenLink" href="#" target="_blank" rel="noopener noreferrer">打开授权页 ↗</a>
-        <button class="close-ticket" id="btnCopyOAuthUrl" type="button">复制链接</button>
+        <a class="btn-accent" id="oauthOpenLink" href="#" target="_blank" rel="noopener noreferrer" data-i18n="oauth_btn_open">打开授权页 ↗</a>
+        <button class="close-ticket" id="btnCopyOAuthUrl" data-i18n="oauth_btn_copy" type="button">复制链接</button>
       </div>
 
       <div class="manual-paste" id="oauthManualBox">
-        <div class="manual-paste-title">步骤 2：复制浏览器地址栏跳转后的完整网址，粘贴到下方提交</div>
+        <div class="manual-paste-title" data-i18n="oauth_step2_title">步骤 2：复制浏览器地址栏跳转后的完整网址，粘贴到下方提交</div>
         <div class="manual-paste-inner">
-          <input id="oauthCallbackInput" type="text" placeholder="粘贴 http://127.0.0.1:18765/?state=...&code=... 或 ?state=...&code=...">
-          <button class="btn-accent" id="btnSubmitCallback" type="button">提交回调完成授权</button>
+          <input id="oauthCallbackInput" type="text" placeholder="粘贴 http://127.0.0.1:18765/?state=...&code=... 或 ?state=...&code=..." data-i18n-placeholder="oauth_step2_ph">
+          <button class="btn-accent" id="btnSubmitCallback" data-i18n="oauth_btn_submit" type="button">提交回调完成授权</button>
           <p class="form-err" id="oauthCallbackErr" hidden></p>
         </div>
       </div>
@@ -639,9 +644,9 @@
       <div class="ticket-footer-row">
         <label class="terms-check">
           <input id="oauthAcceptTermsCheck" type="checkbox" checked>
-          <span>授权后自动确认 Gemini 主服务条款</span>
+          <span data-i18n="oauth_terms_check">授权后自动确认 Gemini 主服务条款</span>
         </label>
-        <button class="close-ticket" id="btnCancelOAuth" type="button">取消授权</button>
+        <button class="close-ticket" id="btnCancelOAuth" data-i18n="oauth_btn_cancel" type="button">取消授权</button>
       </div>
     </div>
   </dialog>
@@ -649,18 +654,18 @@
   <!-- 弹窗：账号额度详情 -->
   <dialog id="quotaDetailDialog">
     <div class="ticket quota-modal">
-      <button class="dialog-close-x" id="btnQuotaDialogX" type="button" aria-label="关闭弹窗">×</button>
+      <button class="dialog-close-x" id="btnQuotaDialogX" type="button" aria-label="关闭弹窗" data-i18n-aria="close_dialog_aria">×</button>
       <div class="quota-modal-head">
         <div>
-          <h2 id="quotaModalTitle">额度详情</h2>
+          <h2 id="quotaModalTitle" data-i18n="qm_title">额度详情</h2>
           <p id="quotaModalSub">-</p>
         </div>
         <span class="pill tier-pro" id="quotaModalTier">PRO</span>
       </div>
       <div class="quota-modal-body" id="quotaModalBody"></div>
       <div class="ticket-actions">
-        <button class="btn-accent" id="btnQuotaModalRefresh" type="button">立即刷新额度 ↻</button>
-        <button class="close-ticket" id="btnCloseQuotaModal" type="button">关闭</button>
+        <button class="btn-accent" id="btnQuotaModalRefresh" data-i18n="qm_btn_refresh" type="button">立即刷新额度 ↻</button>
+        <button class="close-ticket" id="btnCloseQuotaModal" data-i18n="qm_btn_close" type="button">关闭</button>
       </div>
     </div>
   </dialog>
@@ -668,25 +673,26 @@
   <!-- 弹窗：软件更新详情 -->
   <dialog id="updateDialog">
     <div class="ticket update-modal">
-      <button class="dialog-close-x" id="btnUpdateDialogX" type="button" aria-label="关闭弹窗">×</button>
+      <button class="dialog-close-x" id="btnUpdateDialogX" type="button" aria-label="关闭弹窗" data-i18n-aria="close_dialog_aria">×</button>
       <div class="ticket-icon">✦</div>
-      <h2 id="updateModalTitle">发现新版本</h2>
+      <h2 id="updateModalTitle" data-i18n="upd_dlg_title">发现新版本</h2>
       <div class="update-ver-row">
-        <span class="pill" id="updateCurVer">v1.2.4</span>
+        <span class="pill" id="updateCurVer">v1.3.0</span>
         <span class="update-arrow">→</span>
-        <span class="pill tier-pro" id="updateLatestVer">v1.2.4</span>
+        <span class="pill tier-pro" id="updateLatestVer">v1.3.0</span>
       </div>
       <p class="update-meta" id="updateReleaseMeta"></p>
-      <pre class="update-notes" id="updateReleaseNotes">暂无更新说明。</pre>
+      <pre class="update-notes" id="updateReleaseNotes" data-i18n="upd_dlg_notes_empty">暂无更新说明。</pre>
       <div class="ticket-actions">
-        <button class="btn-accent" id="btnUpdateDownload" type="button">前往下载 ↗</button>
-        <button class="close-ticket" id="btnCloseUpdateModal" type="button">稍后再说</button>
+        <button class="btn-accent" id="btnUpdateDownload" data-i18n="upd_dlg_download" type="button">前往下载 ↗</button>
+        <button class="close-ticket" id="btnCloseUpdateModal" data-i18n="upd_dlg_later" type="button">稍后再说</button>
       </div>
-      <p class="update-fallback-tip">提示：安卓覆盖安装后如遇调用报错或套餐显示异常，请卸载旧版后重新安装新版并重新添加账号即可恢复。</p>
+      <p class="update-fallback-tip" data-i18n="upd_dlg_tip">提示：安卓覆盖安装后如遇调用报错或套餐显示异常，请卸载旧版后重新安装新版并重新添加账号即可恢复。</p>
     </div>
   </dialog>
 
   <div class="toast-banner" id="globalToast" hidden></div>
+  <script src="/i18n.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

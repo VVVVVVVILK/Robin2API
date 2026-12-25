@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -32,10 +34,16 @@ func main() {
 	if len(args) > 0 {
 		switch args[0] {
 		case "version", "--version", "-v":
-			fmt.Printf("robin2api v%s (pure Go stdlib, author: VILK)\n", gateway.Version)
+			fmt.Println(formatVersionLine())
 			return
 		case "help", "--help", "-h":
 			printUsage()
+			return
+		case "healthcheck":
+			if err := runHealthcheck(args[1:]); err != nil {
+				log.Printf("healthcheck failed: %v", err)
+				os.Exit(1)
+			}
 			return
 		case "login":
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -66,6 +74,7 @@ Usage:
   robin2api [serve] [flags]    Start HTTP/2 gateway and Lunar Motel Admin UI
   robin2api login [flags]      Interactive / remote Google OAuth PKCE sign-in
   robin2api status [flags]     Display persisted account pool and settings summary
+  robin2api healthcheck [flags] Probe local /healthz endpoint for container healthchecks
   robin2api version            Print version information
 
 Server Flags:
@@ -73,6 +82,75 @@ Server Flags:
   --port int          Listen port (default 8787, env ROBIN_PORT)
   --data-dir string   State directory (default ./data, env ROBIN_DATA_DIR)
   --proxy string      Outbound proxy URL http/https/socks5 (env ROBIN_PROXY)`)
+}
+
+func formatVersionLine() string {
+	extra := ""
+	if c := strings.TrimSpace(gateway.BuildCommit); c != "" {
+		extra += " commit=" + c
+	}
+	if bt := strings.TrimSpace(gateway.BuildTime); bt != "" {
+		extra += " built=" + bt
+	}
+	return fmt.Sprintf("robin2api v%s%s (pure Go stdlib, author: VILK)", gateway.Version, extra)
+}
+
+func runHealthcheck(args []string) error {
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	defaultPort := envStr("ROBIN_PORT", "8787")
+	defaultURL := "http://127.0.0.1:" + defaultPort + "/healthz?strict=1"
+	targetURL := fs.String("url", defaultURL, "Healthcheck URL")
+	timeout := fs.Duration("timeout", 3*time.Second, "Request timeout")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	return probeHealthz(context.Background(), *targetURL, *timeout)
+}
+
+func probeHealthz(ctx context.Context, targetURL string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	// 使用直连客户端避免受容器内出站代理环境变量干扰本机回环探测。
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout: timeout,
+		}).DialContext,
+	}
+	defer transport.CloseIdleConnections()
+	cli := &http.Client{Transport: transport, Timeout: timeout}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthz returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return fmt.Errorf("invalid healthz JSON: %w", err)
+	}
+	if payload.Status != "ok" {
+		return fmt.Errorf("unhealthy status: %q", payload.Status)
+	}
+	return nil
 }
 
 func runStatus(args []string) {
@@ -164,7 +242,7 @@ func runServe(args []string) error {
 			s.NativeYoutubeEnabled = true
 		}
 		if v := strings.TrimSpace(os.Getenv("ROBIN_LOG_LEVEL")); v != "" {
-			s.LogLevel = v
+			s.LogLevel = strings.ToLower(v)
 		}
 		return nil
 	})
@@ -210,7 +288,7 @@ func runServe(args []string) error {
 	logger.Info("Startup", "版本: v%s | 数据目录: %s | 日志级别: %s", gateway.Version, st.DataDir(), cfg.LogLevel)
 	logger.Info("Startup", "账号池已加载 %d 个账号（当前启用 %d 个）", len(allAccs), readyAccs)
 	if cfg.OutboundProxy != "" {
-		logger.Info("Startup", "已配置全局出站代理: %s", cfg.OutboundProxy)
+		logger.Info("Startup", "已配置全局出站代理: %s", proxy.RedactProxyURL(cfg.OutboundProxy))
 	}
 	if st.NeedsSetup() {
 		logger.Warn("Startup", "首次启动：请打开浏览器访问 http://%s/ 直接设置初始管理员密码", addr)

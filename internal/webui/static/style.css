@@ -246,6 +246,7 @@ code {
   align-items: center;
   gap: 8px;
 }
+.lang-switch,
 .theme-switch,
 .nav-pill,
 .nav-logout {
@@ -260,6 +261,23 @@ code {
   line-height: 1;
   box-shadow: 3px 3px 0 var(--shadow);
   white-space: nowrap;
+}
+.lang-switch {
+  background: var(--surface);
+  color: var(--ink);
+  padding: 0 9px;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+.lang-switch:hover {
+  background: var(--accent);
+  color: var(--accent-ink);
+  transform: translate(-1px, -1px);
+  box-shadow: 4px 4px 0 var(--shadow);
+}
+.lang-switch:active {
+  transform: translate(2px, 2px);
+  box-shadow: 1px 1px 0 var(--shadow);
 }
 .theme-switch {
   background: var(--surface);
@@ -311,6 +329,13 @@ code {
   border: 2px solid var(--border);
   box-shadow: 8px 8px 0 var(--shadow);
   padding: 36px;
+}
+.login-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 .login-card h1 {
   font-family: "Archivo Black", "Noto Sans SC", sans-serif;

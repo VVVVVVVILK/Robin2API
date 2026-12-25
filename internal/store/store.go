@@ -50,21 +50,21 @@ type AccountRecord struct {
 
 // PublicAccountView strips sensitive tokens for safe JSON rendering in Admin UI and APIs.
 type PublicAccountView struct {
-	ID            string                       `json:"id"`
-	Email         string                       `json:"email"`
-	Label         string                       `json:"label"`
-	Enabled       bool                         `json:"enabled"`
-	HasRefresh    bool                         `json:"has_refresh"`
-	ExpiresAt     int64                        `json:"expires_at_ms"`
-	CreatedAt     string                       `json:"created_at"`
-	UpdatedAt     string                       `json:"updated_at"`
-	Subscription  oauth.SubscriptionInfo       `json:"subscription"`
-	Terms         oauth.TermsInfo              `json:"terms"`
-	Quota         oauth.QuotaInfo              `json:"quota"`
-	ModelStates   map[string]ModelVerification `json:"model_states"`
-	LastErrorCode string                       `json:"last_error_code,omitempty"`
-	LastErrorAt   int64                        `json:"last_error_at,omitempty"`
-	NeedsReconnect bool                        `json:"needs_reconnect"`
+	ID             string                       `json:"id"`
+	Email          string                       `json:"email"`
+	Label          string                       `json:"label"`
+	Enabled        bool                         `json:"enabled"`
+	HasRefresh     bool                         `json:"has_refresh"`
+	ExpiresAt      int64                        `json:"expires_at_ms"`
+	CreatedAt      string                       `json:"created_at"`
+	UpdatedAt      string                       `json:"updated_at"`
+	Subscription   oauth.SubscriptionInfo       `json:"subscription"`
+	Terms          oauth.TermsInfo              `json:"terms"`
+	Quota          oauth.QuotaInfo              `json:"quota"`
+	ModelStates    map[string]ModelVerification `json:"model_states"`
+	LastErrorCode  string                       `json:"last_error_code,omitempty"`
+	LastErrorAt    int64                        `json:"last_error_at,omitempty"`
+	NeedsReconnect bool                         `json:"needs_reconnect"`
 }
 
 // APIKeyRecord stores a client bearer token (hash for auth + secret for local admin re-copy).
@@ -151,11 +151,19 @@ func DefaultSettings() Settings {
 
 // Store provides thread-safe, atomic JSON persistence for Robin2API state.
 type Store struct {
-	mu       sync.RWMutex
-	dir      string
-	filePath string
-	state    PersistedState
-	initPass string // non-empty only when freshly bootstrapped
+	mu        sync.RWMutex
+	dir       string
+	filePath  string
+	state     PersistedState
+	initPass  string // non-empty only when freshly bootstrapped
+	writeFile func(string, []byte, os.FileMode) error
+}
+
+// SetWriteFailureForTest 注入临时文件写入函数（仅用于测试验证原子提交失败回滚）。
+func (s *Store) SetWriteFailureForTest(fn func(string, []byte, os.FileMode) error) {
+	s.mu.Lock()
+	s.writeFile = fn
+	s.mu.Unlock()
 }
 
 // Open loads or initializes the state store inside dir.
@@ -416,19 +424,69 @@ func (s *Store) Settings() Settings {
 	return cloneSettings(s.state.Settings)
 }
 
+func stringSliceEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func stringMapEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func settingsEqual(a, b Settings) bool {
+	return a.Host == b.Host &&
+		a.Port == b.Port &&
+		a.OutboundProxy == b.OutboundProxy &&
+		a.OAuthClientID == b.OAuthClientID &&
+		a.OAuthClientSecret == b.OAuthClientSecret &&
+		a.MaxConcurrent == b.MaxConcurrent &&
+		a.MaxRequestImages == b.MaxRequestImages &&
+		a.QueueWaitMs == b.QueueWaitMs &&
+		a.QueueMaxPending == b.QueueMaxPending &&
+		a.PostTextIdleGraceMs == b.PostTextIdleGraceMs &&
+		a.DowngradeBackoffRetries == b.DowngradeBackoffRetries &&
+		a.PrefixCacheEnabled == b.PrefixCacheEnabled &&
+		a.NativeYoutubeEnabled == b.NativeYoutubeEnabled &&
+		a.LogLevel == b.LogLevel &&
+		stringSliceEqual(a.DisabledModels, b.DisabledModels) &&
+		stringMapEqual(a.ModelAliases, b.ModelAliases) &&
+		stringMapEqual(a.ModelEfforts, b.ModelEfforts)
+}
+
 // UpdateSettings validates, applies, and persists updated gateway settings.
+// 若归一化后的配置与当前配置完全一致，则直接返回（不写盘、不追加 audit_log）。
 func (s *Store) UpdateSettings(mut func(*Settings) error) (Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := cloneSettings(s.state.Settings)
 	next := cloneSettings(s.state.Settings)
 	if err := mut(&next); err != nil {
-		return cloneSettings(s.state.Settings), err
+		return prev, err
 	}
 	normalizeSettings(&next)
-	s.state.Settings = next
-	s.appendAuditLocked("settings.updated", "", "")
-	if err := s.saveLocked(); err != nil {
-		return cloneSettings(s.state.Settings), err
+	if settingsEqual(prev, next) {
+		return prev, nil
+	}
+	cand := cloneState(s.state)
+	cand.Settings = next
+	appendAuditToState(&cand, "settings.updated", "", "")
+	if err := s.commitLocked(&cand); err != nil {
+		return prev, err
 	}
 	return cloneSettings(next), nil
 }
@@ -538,20 +596,38 @@ func (s *Store) GetAccount(id string) (*AccountRecord, bool) {
 
 // UpdateAccount atomically mutates an account record and persists state.
 func (s *Store) UpdateAccount(id string, fn func(*AccountRecord) error) (*AccountRecord, error) {
+	acc, _, err := s.UpdateAccountIfChanged(id, func(a *AccountRecord) (bool, error) {
+		if err := fn(a); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+	return acc, err
+}
+
+// UpdateAccountIfChanged 在 fn 返回 changed=true 时才原子落盘并更新内存状态；无变化时跳过磁盘写入。
+func (s *Store) UpdateAccountIfChanged(id string, fn func(*AccountRecord) (bool, error)) (*AccountRecord, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	acc, ok := s.state.Accounts[id]
-	if !ok {
-		return nil, errors.New("store: account not found")
+	cur, ok := s.state.Accounts[id]
+	if !ok || cur == nil {
+		return nil, false, errors.New("store: account not found")
 	}
-	if err := fn(acc); err != nil {
-		return nil, err
+	candidateAcc := cloneAccount(cur)
+	changed, err := fn(candidateAcc)
+	if err != nil {
+		return nil, false, err
 	}
-	acc.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := s.saveLocked(); err != nil {
-		return nil, err
+	if !changed {
+		return cloneAccount(cur), false, nil
 	}
-	return cloneAccount(acc), nil
+	next := cloneState(s.state)
+	candidateAcc.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	next.Accounts[id] = candidateAcc
+	if err := s.commitLocked(&next); err != nil {
+		return nil, false, err
+	}
+	return cloneAccount(candidateAcc), true, nil
 }
 
 // DeleteAccount removes an account from the store.
@@ -650,19 +726,39 @@ func (s *Store) AuthenticateAPIKey(token string) (*APIKeyRecord, bool) {
 		return nil, false
 	}
 	digest := sha256Hex(token)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var (
+		matchedID    string
+		prevLastUsed string
+		cp           APIKeyRecord
+		found        bool
+	)
+	s.mu.RLock()
 	for _, rec := range s.state.APIKeys {
 		if rec.Revoked {
 			continue
 		}
 		if subtle.ConstantTimeCompare([]byte(rec.Hash), []byte(digest)) == 1 {
-			rec.LastUsedAt = time.Now().Format("2006-01-02 15:04:05")
-			cp := *rec
-			return &cp, true
+			matchedID = rec.ID
+			prevLastUsed = rec.LastUsedAt
+			cp = *rec
+			found = true
+			break
 		}
 	}
-	return nil, false
+	s.mu.RUnlock()
+	if !found {
+		return nil, false
+	}
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	cp.LastUsedAt = nowStr
+	if prevLastUsed != nowStr {
+		s.mu.Lock()
+		if rec, ok := s.state.APIKeys[matchedID]; ok && !rec.Revoked {
+			rec.LastUsedAt = nowStr
+		}
+		s.mu.Unlock()
+	}
+	return &cp, true
 }
 
 // RevokeAPIKey marks an API key as revoked.
@@ -773,25 +869,47 @@ func (s *Store) AuditEvents() []AuditEvent {
 	return out
 }
 
-func (s *Store) appendAuditLocked(action, target, detail string) {
-	s.state.AuditLog = append(s.state.AuditLog, AuditEvent{
+func appendAuditToState(st *PersistedState, action, target, detail string) {
+	st.AuditLog = append(st.AuditLog, AuditEvent{
 		At:     time.Now().UTC().Format(time.RFC3339),
 		Action: action,
 		Target: target,
 		Detail: detail,
 	})
-	if len(s.state.AuditLog) > 100 {
-		s.state.AuditLog = s.state.AuditLog[len(s.state.AuditLog)-100:]
+	if len(st.AuditLog) > 100 {
+		st.AuditLog = st.AuditLog[len(st.AuditLog)-100:]
 	}
 }
 
+func (s *Store) appendAuditLocked(action, target, detail string) {
+	appendAuditToState(&s.state, action, target, detail)
+}
+
 func (s *Store) saveLocked() error {
-	data, err := json.MarshalIndent(&s.state, "", "  ")
+	return s.saveStateLocked(&s.state)
+}
+
+// commitLocked 先将候选状态原子持久化到磁盘，成功后再提交至内存，避免落盘失败导致内存与磁盘状态分裂。
+func (s *Store) commitLocked(next *PersistedState) error {
+	if err := s.saveStateLocked(next); err != nil {
+		return err
+	}
+	s.state = *next
+	return nil
+}
+
+func (s *Store) saveStateLocked(state *PersistedState) error {
+	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return fmt.Errorf("store: marshal state: %w", err)
 	}
-	tmp := s.filePath + ".tmp." + randomHex(4)
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmp := s.filePath + ".tmp." + randomHex(8)
+	writeFn := os.WriteFile
+	if s.writeFile != nil {
+		writeFn = s.writeFile
+	}
+	if err := writeFn(tmp, data, 0o600); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("store: write temp file: %w", err)
 	}
 	if err := os.Rename(tmp, s.filePath); err != nil {
@@ -799,6 +917,31 @@ func (s *Store) saveLocked() error {
 		return fmt.Errorf("store: atomic rename: %w", err)
 	}
 	return nil
+}
+
+func cloneState(src PersistedState) PersistedState {
+	dst := src
+	dst.Settings = cloneSettings(src.Settings)
+	dst.Accounts = make(map[string]*AccountRecord, len(src.Accounts))
+	for k, v := range src.Accounts {
+		if v != nil {
+			dst.Accounts[k] = cloneAccount(v)
+		}
+	}
+	dst.APIKeys = make(map[string]*APIKeyRecord, len(src.APIKeys))
+	for k, v := range src.APIKeys {
+		if v != nil {
+			cp := *v
+			dst.APIKeys[k] = &cp
+		}
+	}
+	if len(src.QuotaHistory) > 0 {
+		dst.QuotaHistory = append([]QuotaEvent(nil), src.QuotaHistory...)
+	}
+	if len(src.AuditLog) > 0 {
+		dst.AuditLog = append([]AuditEvent(nil), src.AuditLog...)
+	}
+	return dst
 }
 
 func cloneAccount(a *AccountRecord) *AccountRecord {

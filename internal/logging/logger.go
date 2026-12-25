@@ -58,9 +58,9 @@ type Entry struct {
 
 // Stats 汇总运行期日志异常计数。
 type Stats struct {
-	Total      int   `json:"total"`
-	WarnCount  int64 `json:"warn_count"`
-	ErrorCount int64 `json:"error_count"`
+	Total      int    `json:"total"`
+	WarnCount  int64  `json:"warn_count"`
+	ErrorCount int64  `json:"error_count"`
 	Level      string `json:"level"`
 }
 
@@ -70,6 +70,8 @@ type Logger struct {
 	level      Level
 	out        io.Writer
 	entries    []Entry
+	head       int
+	count      int
 	maxSize    int
 	seq        uint64
 	warnCount  int64
@@ -84,7 +86,7 @@ func New(level string, maxEntries int) *Logger {
 	return &Logger{
 		level:   ParseLevel(level),
 		out:     os.Stdout,
-		entries: make([]Entry, 0, maxEntries),
+		entries: make([]Entry, maxEntries),
 		maxSize: maxEntries,
 	}
 }
@@ -113,10 +115,14 @@ func (l *Logger) LevelString() string {
 	return strings.ToLower(l.level.String())
 }
 
-func (l *Logger) Debug(module, format string, args ...any) { l.log(LevelDebug, module, format, args...) }
-func (l *Logger) Info(module, format string, args ...any)  { l.log(LevelInfo, module, format, args...) }
-func (l *Logger) Warn(module, format string, args ...any)  { l.log(LevelWarn, module, format, args...) }
-func (l *Logger) Error(module, format string, args ...any) { l.log(LevelError, module, format, args...) }
+func (l *Logger) Debug(module, format string, args ...any) {
+	l.log(LevelDebug, module, format, args...)
+}
+func (l *Logger) Info(module, format string, args ...any) { l.log(LevelInfo, module, format, args...) }
+func (l *Logger) Warn(module, format string, args ...any) { l.log(LevelWarn, module, format, args...) }
+func (l *Logger) Error(module, format string, args ...any) {
+	l.log(LevelError, module, format, args...)
+}
 
 func (l *Logger) log(lv Level, module, format string, args ...any) {
 	l.mu.Lock()
@@ -142,11 +148,13 @@ func (l *Logger) log(lv Level, module, format string, args ...any) {
 		Module:  module,
 		Message: msg,
 	}
-	if len(l.entries) >= l.maxSize {
-		copy(l.entries, l.entries[1:])
-		l.entries[len(l.entries)-1] = entry
+	if l.count >= l.maxSize {
+		l.entries[l.head] = entry
+		l.head = (l.head + 1) % l.maxSize
 	} else {
-		l.entries = append(l.entries, entry)
+		idx := (l.head + l.count) % l.maxSize
+		l.entries[idx] = entry
+		l.count++
 	}
 	_, _ = fmt.Fprintf(l.out, "%s [%s] [%s] %s\n", now, lv.String(), module, msg)
 }
@@ -158,8 +166,9 @@ func (l *Logger) Query(limit int, levelFilter, keyword string) []Entry {
 	filter := strings.ToUpper(strings.TrimSpace(levelFilter))
 	kw := strings.ToLower(strings.TrimSpace(keyword))
 
-	matched := make([]Entry, 0, len(l.entries))
-	for _, e := range l.entries {
+	matched := make([]Entry, 0, l.count)
+	for i := 0; i < l.count; i++ {
+		e := l.entries[(l.head+i)%l.maxSize]
 		if filter != "" && filter != "ALL" && !strings.EqualFold(e.Level, filter) {
 			continue
 		}
@@ -183,7 +192,7 @@ func (l *Logger) Stats() Stats {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return Stats{
-		Total:      len(l.entries),
+		Total:      l.count,
 		WarnCount:  l.warnCount,
 		ErrorCount: l.errorCount,
 		Level:      strings.ToLower(l.level.String()),
@@ -193,6 +202,8 @@ func (l *Logger) Stats() Stats {
 // Clear 清空内存环形日志缓冲。
 func (l *Logger) Clear() {
 	l.mu.Lock()
-	l.entries = l.entries[:0]
+	clear(l.entries)
+	l.head = 0
+	l.count = 0
 	l.mu.Unlock()
 }

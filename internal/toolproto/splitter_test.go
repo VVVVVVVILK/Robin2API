@@ -213,3 +213,25 @@ func TestFallbackToolCallExtractionAndUnclosedFence(t *testing.T) {
 		t.Fatalf("expected 2 tool calls from array inside unclosed clean-EOF fence, got %d", callCount)
 	}
 }
+
+func TestSplitterPreviewHoldsBackXMLToolCall(t *testing.T) {
+	pol, err := CompilePolicy([]ToolDeclaration{
+		{Type: "function", Function: FunctionSchema{Name: "read_file"}},
+	}, "auto")
+	if err != nil {
+		t.Fatalf("CompilePolicy: %v", err)
+	}
+	sp := NewSplitter(pol, func() string { return "call_xml" })
+	if _, err := sp.Push("Checking file now <tool_ca"); err != nil {
+		t.Fatalf("Push partial xml tag: %v", err)
+	}
+	if got := sp.Preview(); got != "Checking file now " {
+		t.Fatalf("partial <tool_call prefix leaked into Preview: %q", got)
+	}
+	if _, err := sp.Push("ll>{\"name\":\"read_file\",\"arguments\":{}}</tool_call>"); err != nil {
+		t.Fatalf("Push full xml tag: %v", err)
+	}
+	if got := sp.Preview(); got != "Checking file now " {
+		t.Fatalf("full <tool_call> leaked into Preview: %q", got)
+	}
+}

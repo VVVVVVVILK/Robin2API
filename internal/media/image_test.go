@@ -32,6 +32,24 @@ func TestParseDataURIAndSSRFGuard(t *testing.T) {
 	if !IsPublicIP(net.ParseIP("8.8.8.8")) {
 		t.Fatal("8.8.8.8 must be public")
 	}
+	for _, blocked := range []string{
+		"192.0.0.1",
+		"192.0.2.1",
+		"198.18.0.1",
+		"198.51.100.1",
+		"203.0.113.1",
+		"240.0.0.1",
+		"2001:db8::1",
+		"64:ff9b::1",
+		"64:ff9b:1::1",
+		"100::1",
+		"2001::1",
+		"2001:2::1",
+	} {
+		if IsPublicIP(net.ParseIP(blocked)) {
+			t.Fatalf("%s must not be public", blocked)
+		}
+	}
 }
 
 func TestUploaderResumableAndBlobCache(t *testing.T) {

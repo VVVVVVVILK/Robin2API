@@ -2,30 +2,35 @@ package translator
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/vilk/robin2api/internal/cache"
 	"github.com/vilk/robin2api/internal/media"
 	"github.com/vilk/robin2api/internal/toolproto"
 )
 
+const maxAnthropicTextDocBytes = 256 << 10
+
 // AnthropicRequest is the parsed, Robin2API-normalized form of POST /v1/messages.
 type AnthropicRequest struct {
-	Model                 string
-	Stream                bool
-	ThinkingLevel         int
-	ThinkingExplicit      bool
-	ExplicitThinkingLevel *int
-	ReasoningEffort       string
-	Messages              []cache.ChatMessage
-	Images                []*media.ImageInput
-	Tools                 []toolproto.ToolDeclaration
-	ToolChoice            any
-	ResponseFormat        map[string]any
-	SessionUser           string
+	Model                  string
+	Stream                 bool
+	ThinkingLevel          int
+	ThinkingExplicit       bool
+	ExplicitThinkingLevel  *int
+	ReasoningEffort        string
+	Messages               []cache.ChatMessage
+	Images                 []*media.ImageInput
+	Tools                  []toolproto.ToolDeclaration
+	ToolChoice             any
+	DisableParallelToolUse bool
+	ResponseFormat         map[string]any
+	SessionUser            string
 }
 
 // ParseAnthropicRequest decodes an Anthropic Messages API request body and converts
@@ -138,7 +143,11 @@ func ParseAnthropicRequest(raw []byte, maxImages int) (*AnthropicRequest, error)
 	}
 
 	var toolChoice any = "auto"
+	disableParallel := false
 	if tc, ok := body["tool_choice"].(map[string]any); ok {
+		if dp, ok := tc["disable_parallel_tool_use"].(bool); ok {
+			disableParallel = dp
+		}
 		tcType, _ := tc["type"].(string)
 		switch strings.ToLower(strings.TrimSpace(tcType)) {
 		case "auto":
@@ -175,18 +184,19 @@ func ParseAnthropicRequest(raw []byte, maxImages int) (*AnthropicRequest, error)
 	}
 
 	return &AnthropicRequest{
-		Model:                 model,
-		Stream:                stream,
-		ThinkingLevel:         thinkLevel,
-		ThinkingExplicit:      thinkingExplicit,
-		ExplicitThinkingLevel: explicitThinkPtr,
-		ReasoningEffort:       reasoningEffort,
-		Messages:              msgs,
-		Images:                imgs,
-		Tools:                 tools,
-		ToolChoice:            toolChoice,
-		ResponseFormat:        respFormat,
-		SessionUser:           strings.TrimSpace(sessionUser),
+		Model:                  model,
+		Stream:                 stream,
+		ThinkingLevel:          thinkLevel,
+		ThinkingExplicit:       thinkingExplicit,
+		ExplicitThinkingLevel:  explicitThinkPtr,
+		ReasoningEffort:        reasoningEffort,
+		Messages:               msgs,
+		Images:                 imgs,
+		Tools:                  tools,
+		ToolChoice:             toolChoice,
+		DisableParallelToolUse: disableParallel,
+		ResponseFormat:         respFormat,
+		SessionUser:            strings.TrimSpace(sessionUser),
 	}, nil
 }
 
@@ -309,6 +319,7 @@ func convertUserBlocks(role string, blocks []any, remImages int) ([]cache.ChatMe
 	var out []cache.ChatMessage
 	var imgs []*media.ImageInput
 	var textBuf []string
+	docBudget := maxAnthropicTextDocBytes
 
 	flushUser := func() {
 		if len(textBuf) == 0 {
@@ -318,7 +329,7 @@ func convertUserBlocks(role string, blocks []any, remImages int) ([]cache.ChatMe
 		textBuf = nil
 	}
 
-	for _, item := range blocks {
+	for i, item := range blocks {
 		blk, ok := item.(map[string]any)
 		if !ok {
 			continue
@@ -327,40 +338,35 @@ func convertUserBlocks(role string, blocks []any, remImages int) ([]cache.ChatMe
 		case "tool_result":
 			flushUser()
 			callID, _ := blk["tool_use_id"].(string)
+			result, attachments, err := parseToolResult(blk["content"], remImages-len(imgs))
+			if err != nil {
+				return nil, nil, err
+			}
+			imgs = append(imgs, attachments...)
+			if failed, _ := blk["is_error"].(bool); failed {
+				result = "[Tool execution failed: is_error=true]\n" + result
+			}
 			out = append(out, cache.ChatMessage{
 				Role:       "tool",
 				ToolCallID: callID,
-				Content:    flattenToolResult(blk["content"]),
+				Content:    result,
 			})
 		case "text":
 			if t, ok := blk["text"].(string); ok {
 				textBuf = append(textBuf, t)
 			}
 		case "image":
-			if len(imgs) >= remImages {
-				return nil, nil, &toolproto.ProtoError{Code: "IMAGE_COUNT_EXCEEDED", Status: 413, Message: "image count exceeds budget"}
+			img, err := parseBlockImage(blk, remImages-len(imgs))
+			if err != nil {
+				return nil, nil, err
 			}
-			if src, ok := blk["source"].(map[string]any); ok {
-				srcType, _ := src["type"].(string)
-				var rawRef string
-				if srcType == "base64" {
-					mt, _ := src["media_type"].(string)
-					if mt == "" {
-						mt = "image/png"
-					}
-					data, _ := src["data"].(string)
-					rawRef = fmt.Sprintf("data:%s;base64,%s", mt, data)
-				} else if srcType == "url" {
-					rawRef, _ = src["url"].(string)
-				}
-				if rawRef != "" {
-					parsed, err := media.ParseImageReference(rawRef)
-					if err != nil {
-						return nil, nil, &toolproto.ProtoError{Code: "INVALID_IMAGE_INPUT", Status: 400, Message: err.Error()}
-					}
-					imgs = append(imgs, parsed)
-				}
+			imgs = append(imgs, img)
+		case "document":
+			formatted, err := parseBlockDocument(blk, i, &docBudget)
+			if err != nil {
+				return nil, nil, err
 			}
+			textBuf = append(textBuf, formatted)
 		}
 	}
 	flushUser()
@@ -370,25 +376,138 @@ func convertUserBlocks(role string, blocks []any, remImages int) ([]cache.ChatMe
 	return out, imgs, nil
 }
 
-func flattenToolResult(raw any) string {
+func parseBlockImage(block map[string]any, remaining int) (*media.ImageInput, error) {
+	if remaining <= 0 {
+		return nil, &toolproto.ProtoError{Code: "IMAGE_COUNT_EXCEEDED", Status: 413, Message: "image count exceeds budget"}
+	}
+	src, _ := block["source"].(map[string]any)
+	var rawRef string
+	switch src["type"] {
+	case "base64":
+		mt, _ := src["media_type"].(string)
+		if mt == "" {
+			mt = "image/png"
+		}
+		data, _ := src["data"].(string)
+		rawRef = fmt.Sprintf("data:%s;base64,%s", mt, data)
+	case "url":
+		rawRef, _ = src["url"].(string)
+	}
+	if rawRef == "" {
+		return nil, &toolproto.ProtoError{Code: "INVALID_IMAGE_INPUT", Status: 400, Message: "missing image source"}
+	}
+	parsed, err := media.ParseImageReference(rawRef)
+	if err != nil {
+		return nil, &toolproto.ProtoError{Code: "INVALID_IMAGE_INPUT", Status: 400, Message: err.Error()}
+	}
+	return parsed, nil
+}
+
+func parseBlockDocument(block map[string]any, idx int, budget *int) (string, error) {
+	invalid := func(msg string) error {
+		return &toolproto.ProtoError{Code: "ROBIN_TOOL_OUTPUT_INVALID", Status: 400, Message: fmt.Sprintf("document part %d: %s", idx, msg)}
+	}
+	src, ok := block["source"].(map[string]any)
+	if !ok {
+		return "", invalid("missing source object")
+	}
+	srcType := strings.ToLower(strings.TrimSpace(stringField(src, "type")))
+	mediaType := strings.ToLower(strings.TrimSpace(stringField(src, "media_type")))
+	if !supportedAnthropicTextDocMedia(mediaType) {
+		return "", invalid("expected inline UTF-8 text/plain, text/markdown, text/csv or application/json document; binary and external references are unsupported")
+	}
+	var decoded []byte
+	switch srcType {
+	case "text":
+		raw, ok := src["data"].(string)
+		if !ok || len(raw) == 0 {
+			return "", invalid("missing inline text document data")
+		}
+		if len(raw) > *budget {
+			return "", &toolproto.ProtoError{Code: "ROBIN_TOOL_FILE_OVERFLOW", Status: 413, Message: "inline text documents exceed 256 KiB per message/result"}
+		}
+		decoded = []byte(raw)
+	case "base64":
+		encoded, ok := src["data"].(string)
+		if !ok || len(encoded) == 0 {
+			return "", invalid("missing base64 document data")
+		}
+		if len(encoded) > base64.StdEncoding.EncodedLen(*budget) {
+			return "", &toolproto.ProtoError{Code: "ROBIN_TOOL_FILE_OVERFLOW", Status: 413, Message: "page text documents into chunks of at most 256 KiB per message/result"}
+		}
+		var err error
+		decoded, err = base64.StdEncoding.Strict().DecodeString(encoded)
+		if err != nil || len(decoded) == 0 {
+			return "", invalid("invalid base64 document content")
+		}
+	default:
+		return "", invalid("unsupported document source type; only inline text or base64 is supported")
+	}
+	if !utf8.Valid(decoded) || strings.ContainsRune(string(decoded), 0) {
+		return "", invalid("invalid UTF-8 document content")
+	}
+	*budget -= len(decoded)
+	if *budget < 0 {
+		return "", &toolproto.ProtoError{Code: "ROBIN_TOOL_FILE_OVERFLOW", Status: 413, Message: "inline text documents exceed 256 KiB per message/result"}
+	}
+	title := strings.TrimSpace(stringField(block, "title"))
+	if title != "" {
+		return fmt.Sprintf("[Attached text document %q at part %d]\n%s", title, idx, decoded), nil
+	}
+	return fmt.Sprintf("[Attached text document at part %d]\n%s", idx, decoded), nil
+}
+
+func supportedAnthropicTextDocMedia(mt string) bool {
+	mt = strings.TrimSpace(strings.Split(mt, ";")[0])
+	switch mt {
+	case "text/plain", "text/markdown", "text/csv", "application/json":
+		return true
+	default:
+		return false
+	}
+}
+
+func stringField(m map[string]any, k string) string {
+	s, _ := m[k].(string)
+	return s
+}
+
+func parseToolResult(raw any, remaining int) (string, []*media.ImageInput, error) {
 	switch v := raw.(type) {
 	case string:
-		return v
+		return v, nil, nil
 	case []any:
 		var parts []string
-		for _, item := range v {
-			if m, ok := item.(map[string]any); ok {
-				if t, ok := m["text"].(string); ok {
-					parts = append(parts, t)
+		var imgs []*media.ImageInput
+		docBudget := maxAnthropicTextDocBytes
+		for i, item := range v {
+			m, _ := item.(map[string]any)
+			switch m["type"] {
+			case "image":
+				img, err := parseBlockImage(m, remaining-len(imgs))
+				if err != nil {
+					return "", nil, err
+				}
+				imgs = append(imgs, img)
+				parts = append(parts, fmt.Sprintf("[Tool image %d attached]", len(imgs)))
+			case "document":
+				formatted, err := parseBlockDocument(m, i, &docBudget)
+				if err != nil {
+					return "", nil, err
+				}
+				parts = append(parts, formatted)
+			default:
+				if txt, ok := m["text"].(string); ok {
+					parts = append(parts, txt)
 				}
 			}
 		}
-		return strings.Join(parts, "\n")
+		return strings.Join(parts, "\n"), imgs, nil
 	case nil:
-		return ""
+		return "", nil, nil
 	default:
 		b, _ := json.Marshal(v)
-		return string(b)
+		return string(b), nil, nil
 	}
 }
 
@@ -516,6 +635,18 @@ func (w *AnthropicStreamWriter) EmitTextDelta(delta string, inputTokens int) [][
 		"delta": map[string]any{"type": "text_delta", "text": delta},
 	}))
 	return frames
+}
+
+// EmitCloseOpenText closes an open text content block before emitting a mid-stream error frame.
+func (w *AnthropicStreamWriter) EmitCloseOpenText() [][]byte {
+	if !w.textOpen {
+		return nil
+	}
+	w.textOpen = false
+	return [][]byte{formatAnthropicSSE("content_block_stop", map[string]any{
+		"type":  "content_block_stop",
+		"index": w.textBlockIdx,
+	})}
 }
 
 // EmitFinish closes any open text block, emits tool_use blocks, message_delta, and message_stop.

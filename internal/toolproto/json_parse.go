@@ -78,15 +78,18 @@ func ParseBoundedJSONLenient(input string, errStatus int) (any, error) {
 }
 
 // ParseAndRepairBoundedJSON 按严格 RFC 8259 解析 JSON；若本身合法则原样返回 input（零改写），
-// 若仅因字符串内未转义控制字符或尾随逗号失败，则做最小化就地词法修复并返回保留原始键序与文本结构的合法 JSON。
+// 若仅因字符串内非法反斜杠转义、未转义控制字符或尾随逗号失败，则做最小化就地词法修复并返回保留原始键序与文本结构的合法 JSON。
 func ParseAndRepairBoundedJSON(input string, errStatus int) (any, string, error) {
 	val, err := ParseBoundedJSON(input, errStatus)
 	if err == nil {
 		return val, input, nil
 	}
-	repaired, changed1 := escapeRawControlsInJSONStrings(input)
-	repaired2, changed2 := stripTrailingCommasInJSON(repaired)
-	if !changed1 && !changed2 {
+	// Escape invalid backslashes BEFORE raw controls so a stray '\' before a raw
+	// newline byte (0x0a) does not prevent escapeRawControlsInJSONStrings from escaping it.
+	repaired0, changed0 := escapeInvalidBackslashesInJSONStrings(input)
+	repaired1, changed1 := escapeRawControlsInJSONStrings(repaired0)
+	repaired2, changed2 := stripTrailingCommasInJSON(repaired1)
+	if !changed0 && !changed1 && !changed2 {
 		return nil, "", err
 	}
 	val2, err2 := ParseBoundedJSON(repaired2, errStatus)
@@ -94,6 +97,66 @@ func ParseAndRepairBoundedJSON(input string, errStatus int) (any, string, error)
 		return nil, "", err2
 	}
 	return val2, repaired2, nil
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func escapeInvalidBackslashesInJSONStrings(s string) (string, bool) {
+	if len(s) > MaxToolBytes {
+		return s, false
+	}
+	var sb strings.Builder
+	sb.Grow(len(s) + 32)
+	inString := false
+	changed := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !inString {
+			sb.WriteByte(ch)
+			if ch == '"' {
+				inString = true
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = false
+			sb.WriteByte(ch)
+			continue
+		}
+		if ch == '\\' {
+			if i+1 >= len(s) {
+				sb.WriteString(`\\`)
+				changed = true
+				continue
+			}
+			next := s[i+1]
+			switch next {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				sb.WriteByte('\\')
+				sb.WriteByte(next)
+				i++
+			case 'u':
+				if i+5 < len(s) && isHexByte(s[i+2]) && isHexByte(s[i+3]) && isHexByte(s[i+4]) && isHexByte(s[i+5]) {
+					sb.WriteString(s[i : i+6])
+					i += 5
+				} else {
+					sb.WriteString(`\\`)
+					changed = true
+				}
+			default:
+				sb.WriteString(`\\`)
+				changed = true
+			}
+			continue
+		}
+		sb.WriteByte(ch)
+	}
+	if !changed {
+		return s, false
+	}
+	return sb.String(), true
 }
 
 func stripTrailingCommasInJSON(s string) (string, bool) {

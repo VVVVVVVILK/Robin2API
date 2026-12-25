@@ -2,17 +2,28 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
+  const I18N = window.RobinI18n || {
+    getLang: () => 'zh',
+    setLang: () => 'zh',
+    toggleLang: () => 'zh',
+    t: (k) => k,
+    applyDOM: () => {},
+    translateTierReq: (s) => s,
+    translateEffectiveProxy: (s) => s,
+  };
+  const tr = (key, params) => I18N.t(key, params);
 
   // 3 Craft Themes persisted in localStorage (default: paper-light, icon-only switcher)
   const THEMES = [
-    { id: 'paper-light', icon: '☀', name: '暖纸浅色', metaColor: '#ece5d5' },
-    { id: 'cyber-dark', icon: '☾', name: '暗夜赛博', metaColor: '#171629' },
-    { id: 'warm-retro', icon: '◐', name: '奶油复古', metaColor: '#f1e6c9' },
+    { id: 'paper-light', icon: '☀', nameKey: 'theme_paper_light', metaColor: '#ece5d5' },
+    { id: 'cyber-dark', icon: '☾', nameKey: 'theme_cyber_dark', metaColor: '#171629' },
+    { id: 'warm-retro', icon: '◐', nameKey: 'theme_warm_retro', metaColor: '#f1e6c9' },
   ];
   const THEME_STORAGE_KEY = 'robin2api_theme';
 
   function applyTheme(themeId) {
-    const found = THEMES.find((t) => t.id === themeId) || THEMES[0];
+    const found = THEMES.find((th) => th.id === themeId) || THEMES[0];
+    const themeName = tr(found.nameKey);
     document.documentElement.setAttribute('data-theme', found.id);
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme && found.metaColor) {
@@ -22,21 +33,21 @@
     const btn = $('btnThemeSwitch');
     if (btn) {
       btn.textContent = found.icon;
-      btn.title = `当前主题：${found.name}（点击切换）`;
-      btn.setAttribute('aria-label', `切换主题，当前：${found.name}`);
+      btn.title = tr('theme_btn_title', { name: themeName });
+      btn.setAttribute('aria-label', tr('theme_btn_aria', { name: themeName }));
     }
     const mbBtn = $('btnMobileThemeSwitch');
     if (mbBtn) {
-      mbBtn.textContent = `${found.icon} 切换主题（${found.name}）`;
+      mbBtn.textContent = tr('theme_mobile_btn', { icon: found.icon, name: themeName });
     }
   }
 
   function cycleTheme() {
     const cur = document.documentElement.getAttribute('data-theme') || THEMES[0].id;
-    const idx = THEMES.findIndex((t) => t.id === cur);
+    const idx = THEMES.findIndex((th) => th.id === cur);
     const next = THEMES[(idx + 1) % THEMES.length];
     applyTheme(next.id);
-    showToast('已切换主题：' + next.name);
+    showToast(tr('theme_switched', { name: tr(next.nameKey) }));
   }
 
   function initTheme() {
@@ -58,11 +69,57 @@
 
   let csrfToken = '';
   let overview = null;
+  let lastUsageReport = null;
   let currentTab = 'overview';
   let selectedAccountId = null;
   let activeFlowId = null;
   let logTimer = null;
   let logLevelFilter = 'ALL';
+
+  function syncDefaultTestPrompt() {
+    const inp = $('testPromptInput');
+    if (!inp) return;
+    const cur = inp.value.trim();
+    if (!cur || cur === '请只回复正常两个字' || cur === 'Reply with OK only.') {
+      inp.value = tr('acc_test_default_prompt');
+    }
+  }
+
+  function handleLanguageToggle() {
+    I18N.toggleLang();
+    const curTheme = document.documentElement.getAttribute('data-theme') || THEMES[0].id;
+    applyTheme(curTheme);
+    syncDefaultTestPrompt();
+    if (overview) {
+      renderAll();
+    }
+    if (lastUsageReport) {
+      renderUsageBoard(lastUsageReport);
+    }
+    if (latestUpdateStatus) {
+      renderUpdateStatus(latestUpdateStatus, false);
+      if ($('updateDialog') && $('updateDialog').open) {
+        openUpdateModal(latestUpdateStatus);
+      }
+    }
+    if ($('quotaDetailDialog') && $('quotaDetailDialog').open && quotaModalAccountId && overview) {
+      const acc = (overview.accounts || []).find((a) => a.id === quotaModalAccountId);
+      if (acc) openQuotaDetailModal(acc);
+    }
+    if (currentTab === 'logs') {
+      refreshLogs();
+    }
+    showToast(tr('lang_switched'));
+  }
+
+  function initI18n() {
+    I18N.applyDOM();
+    syncDefaultTestPrompt();
+    ['btnLangSwitch', 'btnLoginLangSwitch', 'btnMobileLangSwitch'].forEach((id) => {
+      const el = $(id);
+      if (el) el.onclick = handleLanguageToggle;
+    });
+  }
 
   function formatLocalTime(raw) {
     if (!raw) return '-';
@@ -89,15 +146,16 @@
     }[c]));
   }
 
-  async function copyText(txt, okMsg = '已复制到剪贴板') {
+  async function copyText(txt, okMsg) {
+    const doneMsg = okMsg || tr('copy_ok');
     try {
       if (window.RobinAndroid && typeof window.RobinAndroid.copyText === 'function') {
         window.RobinAndroid.copyText(String(txt ?? ''));
-        showToast(okMsg);
+        showToast(doneMsg);
         return;
       }
       await navigator.clipboard.writeText(txt);
-      showToast(okMsg);
+      showToast(doneMsg);
     } catch {
       try {
         const ta = document.createElement('textarea');
@@ -108,9 +166,9 @@
         ta.select();
         document.execCommand('copy');
         document.body.removeChild(ta);
-        showToast(okMsg);
+        showToast(doneMsg);
       } catch {
-        showToast('剪贴板受限，请手动选中复制');
+        showToast(tr('copy_restricted'));
       }
     }
   }
@@ -191,7 +249,7 @@
   async function checkAuth() {
     try {
       const status = await api('/api/console/auth/status');
-      const verTag = 'v' + (status.version || '1.2.4');
+      const verTag = 'v' + (status.version || '1.3.0');
       $('navVersion').textContent = verTag;
       if ($('setCurrentVersion')) $('setCurrentVersion').textContent = verTag;
       if (status.authenticated) {
@@ -251,7 +309,7 @@
     const p1 = $('setupPassword').value;
     const p2 = $('setupConfirm').value;
     if (p1 !== p2) {
-      $('setupError').textContent = '两次输入的密码不一致';
+      $('setupError').textContent = tr('setup_pw_mismatch');
       $('setupError').hidden = false;
       return;
     }
@@ -263,7 +321,7 @@
       csrfToken = data.csrf_token || '';
       $('setupPassword').value = '';
       $('setupConfirm').value = '';
-      showToast('管理员密码设置成功');
+      showToast(tr('setup_success'));
       await enterConsole();
     } catch (err) {
       $('setupError').textContent = err.message;
@@ -283,7 +341,7 @@
       $('loginPassword').value = '';
       await enterConsole();
     } catch (err) {
-      $('loginError').textContent = err.message || '密码错误';
+      $('loginError').textContent = err.message || tr('login_wrong_pw');
       $('loginError').hidden = false;
     }
   };
@@ -302,7 +360,7 @@
       renderAll();
     } catch (err) {
       if (err.status === 401) { checkAuth(); return; }
-      showToast('刷新数据失败: ' + err.message);
+      showToast(tr('refresh_failed', { msg: err.message }));
     }
   }
 
@@ -311,9 +369,9 @@
     const h = Math.floor(sec / 3600);
     const m = Math.floor((sec % 3600) / 60);
     const s = sec % 60;
-    if (h > 0) return `${h}小时 ${m}分 ${s}秒`;
-    if (m > 0) return `${m}分 ${s}秒`;
-    return `${s}秒`;
+    if (h > 0) return tr('uptime_hms', { h, m, s });
+    if (m > 0) return tr('uptime_ms', { m, s });
+    return tr('uptime_s', { s });
   }
 
   function renderAll() {
@@ -367,16 +425,13 @@
     const ls = overview.log_stats || {};
     const activeKeys = (overview.api_keys || []).filter((k) => !k.revoked);
 
-    // 紧凑 Hero 徽章（全中文）
-    if ($('heroStamp')) $('heroStamp').textContent = readyAccs > 0 ? '运行中' : '待命中';
+    if ($('heroStamp')) $('heroStamp').textContent = readyAccs > 0 ? tr('hero_running') : tr('hero_standby');
 
-    // 顶部元信息
     $('ovListen').textContent = overview.listen_addr || '127.0.0.1:8787';
     $('ovUptime').textContent = formatUptime(overview.uptime_sec);
     $('ovStartedAt').textContent = overview.started_at || '-';
 
-    // 卡片 1: 账号池状态与进度条（同步账号真实剩余额度百分比）
-    $('ovReadyRatio').textContent = `就绪 ${readyAccs} / ${totalAccs}`;
+    $('ovReadyRatio').textContent = tr('ov_ready_ratio', { ready: readyAccs, total: totalAccs });
     let healthPct = 0;
     if (totalAccs > 0) {
       const remSamples = accs
@@ -397,23 +452,23 @@
     const concPct = Math.min(100, Math.round((activeConc / maxConc) * 100));
     $('ovConcText').textContent = `${activeConc} / ${maxConc}`;
     $('ovConcBar').style.width = `${concPct}%`;
-    $('ovQueueSub').textContent = `当前排队：${q.queued || 0} 人`;
+    $('ovQueueSub').textContent = tr('ov_queue_sub', { n: q.queued || 0 });
     $('ovDisabledCount').textContent = String(disabledAccs);
     $('ovReconnectCount').textContent = String(reconnectAccs);
 
-    // 卡片 2: 网关运行指标
     $('ovTodayRequests').textContent = String(overview.today_requests || 0);
     $('ovTotalRequests').textContent = String(overview.total_requests || 0);
     $('ovModels').textContent = String(overview.active_model_cnt || 0);
-    $('ovAuthState').textContent = activeKeys.length > 0 ? `已开启（${activeKeys.length} 把）` : '未开启';
+    $('ovAuthState').textContent = activeKeys.length > 0 ? tr('ov_auth_on', { n: activeKeys.length }) : tr('ov_auth_off');
     const savedKB = Math.round((pc.saved_wire_bytes || 0) / 1024);
     $('ovCache').textContent = pc.enabled
-      ? `已开启（命中 ${pc.hits || 0} · 省 ${savedKB} KB）`
-      : '已关闭';
+      ? tr('ov_cache_on', { hits: pc.hits || 0, kb: savedKB })
+      : tr('ov_cache_off');
     const proxyUrl = (overview.settings && overview.settings.outbound_proxy) || '';
-    $('ovProxy').textContent = overview.effective_proxy || (proxyUrl ? `代理（${proxyUrl}）` : '直连');
+    $('ovProxy').textContent = overview.effective_proxy
+      ? I18N.translateEffectiveProxy(overview.effective_proxy)
+      : (proxyUrl ? tr('ov_proxy_using', { url: proxyUrl }) : tr('ov_proxy_direct'));
 
-    // 卡片 3: 最近配额与异常监控
     $('ovErrCnt').textContent = String(ls.error_count || 0);
     $('ovWarnCnt').textContent = String(ls.warn_count || 0);
     $('ovAbnormalCnt').textContent = String(overview.abnormal_count || 0);
@@ -421,7 +476,7 @@
     const qList = $('quotaEventList');
     const qEvents = overview.quota_history || [];
     if (qEvents.length === 0) {
-      qList.innerHTML = '<div class="qe-row"><span>暂无配额变动记录，请在「账号管理」授权或刷新账号。</span></div>';
+      qList.innerHTML = `<div class="qe-row"><span>${escapeHtml(tr('ov_quota_empty'))}</span></div>`;
     } else {
       qList.innerHTML = qEvents.slice(0, 8).map((ev) => `
         <div class="qe-row ${ev.abnormal ? 'abnormal' : ''}">
@@ -431,26 +486,25 @@
       `).join('');
     }
 
-    // 底部两列网格: 接口地址一览
     const base = window.location.origin;
     const eps = [
-      { label: 'OpenAI 对话', url: base + '/v1/chat/completions' },
-      { label: 'OpenAI Responses', url: base + '/v1/responses' },
-      { label: 'Anthropic 对话', url: base + '/v1/messages' },
-      { label: '模型列表', url: base + '/v1/models' },
-      { label: 'MCP 接口', url: base + '/mcp' },
+      { label: tr('ep_openai_chat'), url: base + '/v1/chat/completions' },
+      { label: tr('ep_openai_resp'), url: base + '/v1/responses' },
+      { label: tr('ep_anthropic'), url: base + '/v1/messages' },
+      { label: tr('ep_models'), url: base + '/v1/models' },
+      { label: tr('ep_mcp'), url: base + '/mcp' },
     ];
     $('endpointList').innerHTML = eps.map((ep) => `
       <div class="ep-row">
         <div class="ep-row-left">
-          <span class="ep-name">${ep.label}</span>
+          <span class="ep-name">${escapeHtml(ep.label)}</span>
           <code class="ep-url" title="${escapeHtml(ep.url)}">${escapeHtml(ep.url)}</code>
         </div>
-        <button class="btn-mini-accent" data-copy-ep="${escapeHtml(ep.url)}" type="button">复制</button>
+        <button class="btn-mini-accent" data-copy-ep="${escapeHtml(ep.url)}" type="button">${escapeHtml(tr('btn_copy'))}</button>
       </div>
     `).join('');
     $('endpointList').querySelectorAll('[data-copy-ep]').forEach((b) => {
-      b.onclick = () => copyText(b.dataset.copyEp, '已复制接口地址');
+      b.onclick = () => copyText(b.dataset.copyEp, tr('toast_ep_copied'));
     });
 
     refreshUsage();
@@ -462,35 +516,39 @@
     const v = Number(n || 0);
     if (v >= 1_000_000) return (v / 1_000_000).toFixed(2) + 'M';
     if (v >= 10_000) return (v / 1_000).toFixed(1) + 'K';
-    return v.toLocaleString('zh-CN');
+    return v.toLocaleString(I18N.getLang() === 'en' ? 'en-US' : 'zh-CN');
   }
 
   async function refreshUsage(daysOverride) {
     if (daysOverride) usageDays = daysOverride;
     try {
       const report = await api(`/api/admin/usage?days=${usageDays}`);
+      lastUsageReport = report;
       renderUsageBoard(report);
     } catch {
-      // 忽略暂时的统计拉取失败，不影响主概览
+      // ignore transient usage fetch errors
     }
   }
 
   function renderUsageBoard(rep) {
     if (!rep || !rep.totals) return;
-    const t = rep.totals;
+    const tot = rep.totals;
     const today = rep.today || {};
 
-    $('usageKpiReqs').textContent = formatTok(t.requests);
-    $('usageKpiReqsSub').textContent = `今日 ${formatTok(today.requests || 0)} 次 · 累计 ${formatTok(t.all_time_requests || 0)}`;
+    $('usageKpiReqs').textContent = formatTok(tot.requests);
+    $('usageKpiReqsSub').textContent = tr('usage_kpi_reqs_sub', {
+      today: formatTok(today.requests || 0),
+      all: formatTok(tot.all_time_requests || 0),
+    });
 
-    $('usageKpiIn').textContent = formatTok(t.input_tokens);
-    $('usageKpiInSub').textContent = `今日 ${formatTok(today.input_tokens || 0)}`;
+    $('usageKpiIn').textContent = formatTok(tot.input_tokens);
+    $('usageKpiInSub').textContent = tr('usage_kpi_in_sub', { today: formatTok(today.input_tokens || 0) });
 
-    $('usageKpiOut').textContent = formatTok(t.output_tokens);
-    $('usageKpiOutSub').textContent = `区间总计 ${formatTok(t.total_tokens)}`;
+    $('usageKpiOut').textContent = formatTok(tot.output_tokens);
+    $('usageKpiOutSub').textContent = tr('usage_kpi_out_sub', { total: formatTok(tot.total_tokens) });
 
-    $('usageKpiCached').textContent = formatTok(t.cached_tokens);
-    $('usageKpiCachedSub').textContent = `命中率 ${Number(t.cache_hit_rate || 0).toFixed(1)}%`;
+    $('usageKpiCached').textContent = formatTok(tot.cached_tokens);
+    $('usageKpiCachedSub').textContent = tr('usage_kpi_cached_sub', { rate: Number(tot.cache_hit_rate || 0).toFixed(1) });
 
     renderUsageChart(rep.daily || []);
     renderUsageModels(rep.by_model || []);
@@ -503,7 +561,7 @@
     if (tip) tip.hidden = true;
     if (!wrap) return;
     if (!Array.isArray(daily) || daily.length === 0) {
-      wrap.innerHTML = '<div class="usage-empty">暂无每日趋势数据</div>';
+      wrap.innerHTML = `<div class="usage-empty">${escapeHtml(tr('usage_empty_daily'))}</div>`;
       return;
     }
 
@@ -560,7 +618,7 @@
     }).join('');
 
     wrap.innerHTML = `
-      <svg class="usage-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="每日 Token 消耗趋势图">
+      <svg class="usage-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${escapeHtml(tr('usage_chart_aria'))}">
         ${gridLines}
         <polyline class="usage-trend-line" fill="none" points="${linePts.join(' ')}"></polyline>
         ${bars.join('')}
@@ -571,7 +629,14 @@
     const showTip = (idx) => {
       const d = daily[idx];
       if (!d || !tip) return;
-      tip.innerHTML = `<strong>${escapeHtml(d.date)}</strong> · 请求 ${d.requests || 0} 次 · 总计 ${formatTok(d.total_tokens || 0)}（输入 ${formatTok(d.input_tokens || 0)} / 输出 ${formatTok(d.output_tokens || 0)} / 缓存 ${formatTok(d.cached_tokens || 0)}）`;
+      tip.innerHTML = tr('usage_tip_fmt', {
+        date: escapeHtml(d.date),
+        reqs: d.requests || 0,
+        total: formatTok(d.total_tokens || 0),
+        inTok: formatTok(d.input_tokens || 0),
+        outTok: formatTok(d.output_tokens || 0),
+        cached: formatTok(d.cached_tokens || 0),
+      });
       tip.hidden = false;
     };
     wrap.querySelectorAll('.usage-bar-col').forEach((g) => {
@@ -585,10 +650,10 @@
   function renderUsageModels(models) {
     const list = $('usageModelList');
     const cnt = $('usageModelCount');
-    if (cnt) cnt.textContent = `${models.length} 个模型`;
+    if (cnt) cnt.textContent = tr('usage_model_count', { n: models.length });
     if (!list) return;
     if (!Array.isArray(models) || models.length === 0) {
-      list.innerHTML = '<div class="usage-empty">当前时间窗内暂无模型消耗</div>';
+      list.innerHTML = `<div class="usage-empty">${escapeHtml(tr('usage_model_empty'))}</div>`;
       return;
     }
     list.innerHTML = models.map((m) => {
@@ -597,7 +662,7 @@
         <div class="usage-model-row">
           <div class="usage-model-top">
             <strong class="usage-model-name">${escapeHtml(m.model)}</strong>
-            <span class="usage-model-meta">${formatTok(m.total_tokens)} (${Number(m.share_percent || 0).toFixed(1)}%) · ${m.requests} 次</span>
+            <span class="usage-model-meta">${escapeHtml(tr('usage_model_meta', { total: formatTok(m.total_tokens), pct: Number(m.share_percent || 0).toFixed(1), reqs: m.requests }))}</span>
           </div>
           <div class="acc-bar-track"><div class="acc-bar-fill usage-share-fill" style="width:${pct}%"></div></div>
         </div>
@@ -608,10 +673,10 @@
   function renderUsageRecent(records) {
     const list = $('usageRecentList');
     const cnt = $('usageRecentCount');
-    if (cnt) cnt.textContent = `显示 ${records.length} / 50 条`;
+    if (cnt) cnt.textContent = tr('usage_recent_showing', { n: records.length });
     if (!list) return;
     if (!Array.isArray(records) || records.length === 0) {
-      list.innerHTML = '<div class="usage-empty">暂无最近调用记录</div>';
+      list.innerHTML = `<div class="usage-empty">${escapeHtml(tr('usage_recent_empty'))}</div>`;
       return;
     }
     list.innerHTML = records.map((r) => `
@@ -622,9 +687,9 @@
           <span class="usage-rec-acc">${escapeHtml(r.account_label || '-')}</span>
         </div>
         <div class="usage-rec-nums">
-          <span>输入 ${formatTok(r.input_tokens)}</span>
-          <span>输出 ${formatTok(r.output_tokens)}</span>
-          ${Number(r.cached_tokens || 0) > 0 ? `<span class="usage-rec-cache">缓存 ${formatTok(r.cached_tokens)}</span>` : ''}
+          <span>${escapeHtml(tr('usage_rec_in', { n: formatTok(r.input_tokens) }))}</span>
+          <span>${escapeHtml(tr('usage_rec_out', { n: formatTok(r.output_tokens) }))}</span>
+          ${Number(r.cached_tokens || 0) > 0 ? `<span class="usage-rec-cache">${escapeHtml(tr('usage_rec_cache', { n: formatTok(r.cached_tokens) }))}</span>` : ''}
           <span class="usage-rec-time">${escapeHtml(formatLocalTime(r.timestamp))}</span>
         </div>
       </div>
@@ -642,13 +707,13 @@
   }
   if ($('btnClearUsage')) {
     $('btnClearUsage').onclick = async () => {
-      if (!confirm('确认清空全部 Token 消耗统计与调用明细？此操作不可撤销。')) return;
+      if (!confirm(tr('usage_clear_confirm'))) return;
       try {
         await api('/api/admin/usage/clear', { method: 'POST' });
-        showToast('已清空 Token 消耗统计记录');
+        showToast(tr('usage_cleared'));
         await refreshUsage();
       } catch (err) {
-        showToast('清空失败: ' + err.message);
+        showToast(tr('usage_clear_failed', { msg: err.message }));
       }
     };
   }
@@ -659,25 +724,27 @@
   function tierLabel(sub) {
     const t = (sub && sub.tier) ? String(sub.tier).toLowerCase() : 'unknown';
     const map = {
-      free: '免费版',
-      plus: 'Plus 会员',
-      pro: 'Pro 会员',
-      ultra: 'Ultra 会员',
-      ultra_pro: 'Ultra 尊享',
-      unknown: '未检测',
+      free: tr('tier_free'),
+      plus: tr('tier_plus'),
+      pro: tr('tier_pro'),
+      ultra: tr('tier_ultra'),
+      ultra_pro: tr('tier_ultra_pro'),
+      unknown: tr('tier_unknown'),
     };
     return map[t] || t.toUpperCase();
   }
 
   function quotaSummary(q) {
-    if (!q || q.status === 'unqueried') return '未探测';
-    if (q.status === 'error') return '探测异常：' + (q.error_code || '失败');
+    if (!q || q.status === 'unqueried') return tr('quota_unqueried');
+    if (q.status === 'error') return tr('quota_error', { code: q.error_code || tr('quota_error_fallback') });
     if (Array.isArray(q.usage_rows) && q.usage_rows.length > 0) {
       const row = q.usage_rows[0];
-      const pct = typeof row.provider_percent === 'number' ? `已用 ${row.provider_percent.toFixed(1)}%` : '已同步';
-      return `${row.label || '用量'}：${pct}`;
+      const pct = typeof row.provider_percent === 'number'
+        ? tr('quota_used_pct', { pct: row.provider_percent.toFixed(1) })
+        : tr('quota_synced');
+      return `${row.label || tr('quota_usage_label')}: ${pct}`;
     }
-    if (typeof q.remaining_percent === 'number') return `剩余 ${q.remaining_percent.toFixed(1)}%`;
+    if (typeof q.remaining_percent === 'number') return tr('quota_rem_pct', { pct: q.remaining_percent.toFixed(1) });
     return q.status;
   }
 
@@ -687,19 +754,22 @@
     if (!acc) return;
     quotaModalAccountId = acc.id;
     $('quotaModalTitle').textContent = acc.email || acc.id;
-    $('quotaModalSub').textContent = `编号：${acc.id} · 最近探测：${formatLocalTime(acc.quota?.updated_at || acc.updated_at)}`;
+    $('quotaModalSub').textContent = tr('qm_sub', {
+      id: acc.id,
+      time: formatLocalTime(acc.quota?.updated_at || acc.updated_at),
+    });
     $('quotaModalTier').textContent = tierLabel(acc.subscription);
 
     const q = acc.quota || {};
     const parts = [];
 
     const rows = Array.isArray(q.usage_rows) ? q.usage_rows : [];
-    parts.push('<div class="qm-section-title">周额度 / 配额周期明细</div>');
+    parts.push(`<div class="qm-section-title">${escapeHtml(tr('qm_sec_weekly'))}</div>`);
     if (rows.length === 0) {
       const rem = computeRemainingPercent(q);
       parts.push(`<div class="qm-row">
-        <div class="qm-row-top"><strong>总体配额状态</strong><strong>${rem !== null ? `剩余 ${rem.toFixed(1)}%` : escapeHtml(quotaSummary(q))}</strong></div>
-        <div class="qm-row-sub">${q.status === 'error' ? '错误码：' + escapeHtml(q.error_code || '-') : '点击下方「立即刷新额度」可拉取最新明细。'}</div>
+        <div class="qm-row-top"><strong>${escapeHtml(tr('qm_overall'))}</strong><strong>${rem !== null ? escapeHtml(tr('quota_rem_pct', { pct: rem.toFixed(1) })) : escapeHtml(quotaSummary(q))}</strong></div>
+        <div class="qm-row-sub">${q.status === 'error' ? escapeHtml(tr('qm_err_code', { code: q.error_code || '-' })) : escapeHtml(tr('qm_click_refresh'))}</div>
       </div>`);
     } else {
       for (const row of rows) {
@@ -707,11 +777,11 @@
         const ratioMode = String(row.ratio_mode || '').toLowerCase();
         const rem = used !== null ? ((ratioMode.includes('remain') || ratioMode.includes('avail')) ? used : Math.max(0, 100 - used)) : null;
         const pctWidth = rem !== null ? Math.max(0, Math.min(100, rem)) : 0;
-        const resetText = row.provider_timestamp ? `重置时间：${formatLocalTime(row.provider_timestamp)}` : '';
+        const resetText = row.provider_timestamp ? tr('qm_reset_at', { time: formatLocalTime(row.provider_timestamp) }) : '';
         parts.push(`<div class="qm-row">
           <div class="qm-row-top">
-            <strong>${escapeHtml(row.label || '配额窗口')}</strong>
-            <strong>${rem !== null ? `剩余 ${rem.toFixed(1)}%（已用 ${(100 - rem).toFixed(1)}%）` : '已同步'}</strong>
+            <strong>${escapeHtml(row.label || tr('qm_window_default'))}</strong>
+            <strong>${rem !== null ? escapeHtml(tr('qm_rem_used', { rem: rem.toFixed(1), used: (100 - rem).toFixed(1) })) : escapeHtml(tr('quota_synced'))}</strong>
           </div>
           <div class="acc-bar-track"><div class="acc-bar-fill ${rem !== null && rem < 20 ? 'warn' : ''}" style="width:${pctWidth}%"></div></div>
           ${resetText ? `<div class="qm-row-sub">${escapeHtml(resetText)}</div>` : ''}
@@ -721,13 +791,13 @@
 
     const budgets = Array.isArray(q.budgets) ? q.budgets : [];
     if (budgets.length > 0) {
-      parts.push('<div class="qm-section-title">实时返回预算快照</div>');
+      parts.push(`<div class="qm-section-title">${escapeHtml(tr('qm_sec_budgets'))}</div>`);
       for (const b of budgets) {
-        const rem = typeof b.remaining_percent === 'number' ? `${b.remaining_percent.toFixed(1)}%` : '-';
-        const avail = (typeof b.available === 'number' && typeof b.max === 'number') ? `${b.available} / ${b.max}` : '';
+        const rem = typeof b.remaining_percent === 'number' ? tr('quota_rem_pct', { pct: b.remaining_percent.toFixed(1) }) : '-';
+        const avail = (typeof b.available === 'number' && typeof b.max === 'number') ? `(${b.available} / ${b.max})` : '';
         parts.push(`<div class="qm-row">
-          <div class="qm-row-top"><span>${escapeHtml(b.source_path || 'Budget')}</span><strong>剩余 ${rem} ${avail ? `(${avail})` : ''}</strong></div>
-          ${b.refill_at ? `<div class="qm-row-sub">补充时间：${escapeHtml(formatLocalTime(b.refill_at))}</div>` : ''}
+          <div class="qm-row-top"><span>${escapeHtml(b.source_path || 'Budget')}</span><strong>${escapeHtml(rem)} ${escapeHtml(avail)}</strong></div>
+          ${b.refill_at ? `<div class="qm-row-sub">${escapeHtml(tr('qm_refill_at', { time: formatLocalTime(b.refill_at) }))}</div>` : ''}
         </div>`);
       }
     }
@@ -735,12 +805,12 @@
     const ms = acc.model_states || {};
     const msEntries = Object.entries(ms);
     if (msEntries.length > 0) {
-      parts.push('<div class="qm-section-title">模型级验证状态</div>');
-      const stateLabel = (st) => st === 'verified' ? '已验证' : '未验证';
+      parts.push(`<div class="qm-section-title">${escapeHtml(tr('qm_sec_models'))}</div>`);
+      const stateLabel = (st) => st === 'verified' ? tr('qm_state_verified') : tr('qm_state_unverified');
       parts.push('<div class="qm-model-grid">' + msEntries.map(([mid, info]) => `
         <div class="qm-model-chip">
           <span>${escapeHtml(mid)}</span>
-          <strong>${stateLabel(info.state)}</strong>
+          <strong>${escapeHtml(stateLabel(info.state))}</strong>
         </div>
       `).join('') + '</div>');
     }
@@ -756,18 +826,18 @@
     if (!quotaModalAccountId) return;
     const btn = $('btnQuotaModalRefresh');
     btn.disabled = true;
-    btn.textContent = '刷新中...';
+    btn.textContent = tr('acc_refreshing');
     try {
       await api('/api/console/accounts/' + encodeURIComponent(quotaModalAccountId) + '/refresh', { method: 'POST' });
-      showToast('账号额度已刷新');
+      showToast(tr('qm_toast_refreshed'));
       await refreshOverview();
       const updated = (overview?.accounts || []).find((a) => a.id === quotaModalAccountId);
       if (updated) openQuotaDetailModal(updated);
     } catch (err) {
-      showToast('刷新失败：' + err.message);
+      showToast(tr('acc_toast_refresh_fail', { msg: err.message }));
     } finally {
       btn.disabled = false;
-      btn.textContent = '立即刷新额度 ↻';
+      btn.textContent = tr('qm_btn_refresh');
     }
   };
 
@@ -786,11 +856,11 @@
       const tier = (acc.subscription && acc.subscription.tier) || 'unknown';
       const tierClass = (tier === 'ultra' || tier === 'ultra_pro' || tier === 'pro') ? 'tier-pro' : 'tier-badge';
       const remPct = computeRemainingPercent(acc.quota);
-      const remText = remPct !== null ? `${remPct.toFixed(1)}%` : '未探测';
+      const remText = remPct !== null ? `${remPct.toFixed(1)}%` : tr('quota_unqueried');
       const remBarW = remPct !== null ? Math.max(2, Math.min(100, remPct)) : 0;
 
       const tokValid = acc.has_refresh && !acc.needs_reconnect;
-      const tokText = acc.needs_reconnect ? '需重新授权' : (tokValid ? '自动续期有效' : '无刷新凭据');
+      const tokText = acc.needs_reconnect ? tr('acc_tok_reauth') : (tokValid ? tr('acc_tok_ok') : tr('acc_tok_no_refresh'));
       const tokBarW = tokValid ? 100 : (acc.needs_reconnect ? 15 : 50);
 
       const rt = runtimeMap[acc.id] || {};
@@ -802,9 +872,9 @@
 
       const dotClass = acc.needs_reconnect ? 'err' : (acc.enabled ? '' : 'paused');
       const statusBadge = acc.needs_reconnect
-        ? '<span class="pill tier-badge">需重登</span>'
-        : (acc.enabled ? '<span class="pill tier-pro">就绪</span>' : '<span class="pill">已停用</span>');
-      const termsShort = (acc.terms && acc.terms.status === 'accepted') ? '条款已确认' : '条款未确认';
+        ? `<span class="pill tier-badge">${escapeHtml(tr('acc_status_reauth'))}</span>`
+        : (acc.enabled ? `<span class="pill tier-pro">${escapeHtml(tr('acc_status_ready'))}</span>` : `<span class="pill">${escapeHtml(tr('acc_status_disabled'))}</span>`);
+      const termsShort = (acc.terms && acc.terms.status === 'accepted') ? tr('acc_terms_ok') : tr('acc_terms_pending');
 
       card.innerHTML = `
         <div class="acc-top">
@@ -820,32 +890,32 @@
         <div class="acc-body">
           <div class="acc-metrics-3">
             <div class="acc-metric">
-              <div class="acc-metric-head"><span>剩余额度</span><strong>${escapeHtml(remText)}</strong></div>
+              <div class="acc-metric-head"><span>${escapeHtml(tr('acc_metric_quota'))}</span><strong>${escapeHtml(remText)}</strong></div>
               <div class="acc-bar-track"><div class="acc-bar-fill ${remPct !== null && remPct < 20 ? 'warn' : ''}" style="width:${remBarW}%"></div></div>
             </div>
             <div class="acc-metric">
-              <div class="acc-metric-head"><span>Token 状态</span><strong>${escapeHtml(tokText)}</strong></div>
+              <div class="acc-metric-head"><span>${escapeHtml(tr('acc_metric_token'))}</span><strong>${escapeHtml(tokText)}</strong></div>
               <div class="acc-bar-track"><div class="acc-bar-fill ${tokValid ? 'alt' : 'warn'}" style="width:${tokBarW}%"></div></div>
             </div>
             <div class="acc-metric">
-              <div class="acc-metric-head"><span>并发槽位</span><strong>${inFlight}/${maxSlot}</strong></div>
+              <div class="acc-metric-head"><span>${escapeHtml(tr('acc_metric_slots'))}</span><strong>${inFlight}/${maxSlot}</strong></div>
               <div class="acc-bar-track"><div class="acc-bar-fill" style="width:${slotPct}%"></div></div>
             </div>
           </div>
 
           <div class="acc-meta-line">
-            <span>备注：<strong>${escapeHtml(acc.label || '未设置')}</strong> · ${termsShort}</span>
-            <span>请求：<strong>${reqCnt}</strong> · 错误：<strong>${errCnt}</strong></span>
+            <span>${escapeHtml(tr('acc_meta_label'))}<strong>${escapeHtml(acc.label || tr('acc_meta_unset'))}</strong> · ${escapeHtml(termsShort)}</span>
+            <span>${escapeHtml(tr('acc_meta_reqs'))}<strong>${reqCnt}</strong> · ${escapeHtml(tr('acc_meta_errs'))}<strong>${errCnt}</strong></span>
           </div>
 
           <div class="acc-actions">
-            <button class="btn-mini-accent" data-act="refresh" type="button">刷新额度</button>
-            <button class="btn-mini-outline" data-act="detail" type="button">额度详情</button>
-            <button class="btn-mini-outline" data-act="toggle" type="button">${acc.enabled ? '停用' : '启用'}</button>
-            <button class="btn-mini-badge" data-act="delete" type="button">删除</button>
+            <button class="btn-mini-accent" data-act="refresh" type="button">${escapeHtml(tr('acc_act_refresh'))}</button>
+            <button class="btn-mini-outline" data-act="detail" type="button">${escapeHtml(tr('acc_act_detail'))}</button>
+            <button class="btn-mini-outline" data-act="toggle" type="button">${escapeHtml(acc.enabled ? tr('acc_act_disable') : tr('acc_act_enable'))}</button>
+            <button class="btn-mini-badge" data-act="delete" type="button">${escapeHtml(tr('acc_act_delete'))}</button>
           </div>
         </div>
-        ${acc.needs_reconnect ? '<div class="acc-alert">⚠ 登录凭据已失效 · 点击右侧「重新登录授权」恢复</div>' : ''}
+        ${acc.needs_reconnect ? `<div class="acc-alert">${escapeHtml(tr('acc_alert_reauth'))}</div>` : ''}
       `;
 
       card.onclick = () => { selectedAccountId = acc.id; renderAccounts(accs); };
@@ -854,15 +924,15 @@
         e.stopPropagation();
         const btn = e.currentTarget;
         btn.disabled = true;
-        btn.textContent = '刷新中...';
+        btn.textContent = tr('acc_refreshing');
         try {
           await api('/api/console/accounts/' + encodeURIComponent(acc.id) + '/refresh', { method: 'POST' });
-          showToast(`已刷新 ${acc.email || acc.id} 额度`);
+          showToast(tr('acc_toast_refreshed', { name: acc.email || acc.id }));
           await refreshOverview();
         } catch (err) {
-          showToast('刷新失败：' + err.message);
+          showToast(tr('acc_toast_refresh_fail', { msg: err.message }));
           btn.disabled = false;
-          btn.textContent = '刷新额度';
+          btn.textContent = tr('acc_act_refresh');
         }
       };
 
@@ -879,23 +949,23 @@
             method: 'PATCH',
             body: JSON.stringify({ enabled: !acc.enabled }),
           });
-          showToast(acc.enabled ? '账号已停用' : '账号已启用');
+          showToast(acc.enabled ? tr('acc_toast_disabled') : tr('acc_toast_enabled'));
           await refreshOverview();
         } catch (err) {
-          showToast('切换失败：' + err.message);
+          showToast(tr('acc_toast_toggle_fail', { msg: err.message }));
         }
       };
 
       card.querySelector('[data-act="delete"]').onclick = async (e) => {
         e.stopPropagation();
-        if (!confirm(`确认永久删除账号 ${acc.email || acc.id}？`)) return;
+        if (!confirm(tr('acc_confirm_delete', { name: acc.email || acc.id }))) return;
         try {
           await api('/api/console/accounts/' + encodeURIComponent(acc.id), { method: 'DELETE' });
           if (selectedAccountId === acc.id) selectedAccountId = null;
-          showToast('账号已删除');
+          showToast(tr('acc_toast_deleted'));
           await refreshOverview();
         } catch (err) {
-          showToast('删除失败：' + err.message);
+          showToast(tr('delete_failed', { msg: err.message }));
         }
       };
 
@@ -908,43 +978,43 @@
       panelEl.classList.toggle('is-empty', !selected);
     }
     if (!selected) {
-      $('panelTitle').textContent = '未选中账号';
-      $('panelSub').textContent = '请从左侧选择账号卡片，或点击下方按钮新增 Google 账号。';
+      $('panelTitle').textContent = tr('acc_panel_none');
+      $('panelSub').textContent = tr('acc_panel_none_short');
       $('panelAccountControls').hidden = true;
       return;
     }
     $('panelAccountControls').hidden = false;
     $('panelTitle').textContent = selected.email || selected.id;
-    $('panelSub').textContent = `编号：${selected.id} · 更新于 ${formatLocalTime(selected.updated_at)}`;
+    $('panelSub').textContent = tr('acc_panel_sub', { id: selected.id, time: formatLocalTime(selected.updated_at) });
     $('panelTier').textContent = tierLabel(selected.subscription);
     $('panelTerms').textContent = (selected.terms && selected.terms.status === 'accepted')
-      ? `已确认（v${selected.terms.version || '-'}）`
-      : (selected.terms?.status === 'pending' ? '待确认' : '未检测');
+      ? tr('acc_terms_accepted_ver', { ver: selected.terms.version || '-' })
+      : (selected.terms?.status === 'pending' ? tr('acc_terms_wait') : tr('tier_unknown'));
     const selRem = computeRemainingPercent(selected.quota);
     $('panelQuota').textContent = selRem !== null
-      ? `剩余 ${selRem.toFixed(1)}%（${quotaSummary(selected.quota)}）`
+      ? tr('quota_rem_detail', { pct: selRem.toFixed(1), summary: quotaSummary(selected.quota) })
       : quotaSummary(selected.quota);
     $('editLabelInput').value = selected.label || '';
-    $('btnToggleEnable').textContent = selected.enabled ? '停用此账号' : '启用此账号';
+    $('btnToggleEnable').textContent = selected.enabled ? tr('acc_btn_disable_this') : tr('acc_btn_enable_this');
   }
 
   function renderCatalogStatus(st) {
     const el = $('catalogSyncMeta');
     if (!el) return;
     if (!st) {
-      el.textContent = '目录来源：内置默认';
+      el.textContent = tr('mod_src_prefix') + tr('mod_src_builtin');
       return;
     }
     const sourceMap = {
-      remote: '远程已同步',
-      cache: '本地缓存',
-      builtin: '内置默认',
+      remote: tr('mod_src_remote'),
+      cache: tr('mod_src_cache'),
+      builtin: tr('mod_src_builtin'),
     };
-    const parts = [`目录来源：${sourceMap[st.source] || '内置默认'}`];
-    if (st.model_count) parts.push(`共 ${st.model_count} 个模型`);
-    if (st.last_sync_at) parts.push(`同步时间 ${st.last_sync_at}`);
-    else if (st.updated_at) parts.push(`目录日期 ${st.updated_at}`);
-    if (st.last_error) parts.push(`最近失败：${st.last_error}`);
+    const parts = [tr('mod_src_prefix') + (sourceMap[st.source] || tr('mod_src_builtin'))];
+    if (st.model_count) parts.push(tr('mod_src_count', { n: st.model_count }));
+    if (st.last_sync_at) parts.push(tr('mod_src_sync_at', { time: st.last_sync_at }));
+    else if (st.updated_at) parts.push(tr('mod_src_updated_at', { time: st.updated_at }));
+    if (st.last_error) parts.push(tr('mod_src_err', { err: st.last_error }));
     el.textContent = parts.join(' · ');
   }
 
@@ -964,59 +1034,60 @@
     const disabledSet = new Set(settings.disabled_models || []);
     const modelEfforts = settings.model_efforts || {};
     const effortOptions = [
-      { value: '', label: '默认（high）' },
-      { value: 'none', label: 'none（关闭思考）' },
-      { value: 'low', label: 'low（低）' },
-      { value: 'medium', label: 'medium（中）' },
-      { value: 'high', label: 'high（高，上游默认）' },
+      { value: '', label: tr('mod_effort_default') },
+      { value: 'none', label: tr('mod_effort_none') },
+      { value: 'low', label: tr('mod_effort_low') },
+      { value: 'medium', label: tr('mod_effort_medium') },
+      { value: 'high', label: tr('mod_effort_high') },
     ];
     grid.innerHTML = models.map((m) => {
       let effortHtml = '';
       if (!m.alias_of) {
         if (m.reasoning) {
           const curVal = m.configured_reasoning_effort || modelEfforts[m.id] || '';
-          const opts = effortOptions.map((o) => `<option value="${o.value}"${curVal === o.value ? ' selected' : ''}>${o.label}</option>`).join('');
+          const opts = effortOptions.map((o) => `<option value="${o.value}"${curVal === o.value ? ' selected' : ''}>${escapeHtml(o.label)}</option>`).join('');
           effortHtml = `
             <div class="model-effort-row">
-              <label class="model-effort-label" for="effort-${escapeHtml(m.id)}">思考档位</label>
+              <label class="model-effort-label" for="effort-${escapeHtml(m.id)}">${escapeHtml(tr('mod_effort_label'))}</label>
               <select class="model-effort-select" id="effort-${escapeHtml(m.id)}" data-effort-model="${escapeHtml(m.id)}">${opts}</select>
             </div>`;
         } else {
           effortHtml = `
             <div class="model-effort-row">
-              <label class="model-effort-label">思考档位</label>
-              <select class="model-effort-select" disabled><option value="">自动（不可选）</option></select>
+              <label class="model-effort-label">${escapeHtml(tr('mod_effort_label'))}</label>
+              <select class="model-effort-select" disabled><option value="">${escapeHtml(tr('mod_effort_auto_locked'))}</option></select>
             </div>`;
         }
       } else {
-        const effLabel = m.reasoning ? (m.default_reasoning_effort || 'high') : '自动';
-        effortHtml = `<div class="key-meta">生效思考档位：<strong>${escapeHtml(effLabel)}</strong></div>`;
+        const effLabel = m.reasoning ? (m.default_reasoning_effort || 'high') : tr('mod_effort_auto');
+        effortHtml = `<div class="key-meta">${escapeHtml(tr('mod_effort_active'))}<strong>${escapeHtml(effLabel)}</strong></div>`;
       }
+      const tierReqText = I18N.translateTierReq(m.tier_requirement || '');
       return `
       <article class="model-card ${m.disabled ? 'is-disabled' : ''}">
         <div class="model-card-head">
           <span class="model-id">${escapeHtml(m.id)}</span>
           <div class="model-card-actions">
-            <button class="btn-mini-accent" data-copy-model="${escapeHtml(m.id)}" type="button">复制 ID</button>
-            ${!m.alias_of ? `<button class="btn-mini-outline" data-toggle-model="${escapeHtml(m.id)}" type="button">${m.disabled ? '启用' : '禁用'}</button>` : ''}
+            <button class="btn-mini-accent" data-copy-model="${escapeHtml(m.id)}" type="button">${escapeHtml(tr('mod_copy_id'))}</button>
+            ${!m.alias_of ? `<button class="btn-mini-outline" data-toggle-model="${escapeHtml(m.id)}" type="button">${escapeHtml(m.disabled ? tr('acc_act_enable') : tr('acc_act_disable'))}</button>` : ''}
           </div>
         </div>
         <div class="pill-row">
-          <span class="pill tier-dark">${Math.round((m.context_window || 128000) / 1000)}K 上下文</span>
-          <span class="pill tier-pro">可用账号：${m.eligible_accounts}</span>
-          ${m.reasoning ? '<span class="pill">支持思考</span>' : '<span class="pill">智能路由</span>'}
-          ${Array.isArray(m.aliases) && m.aliases.length > 0 ? `<span class="pill">兼容：${escapeHtml(m.aliases.join(', '))}</span>` : ''}
-          ${m.alias_of ? `<span class="pill tier-badge">别名 → ${escapeHtml(m.alias_of)}</span>` : ''}
-          ${m.disabled ? '<span class="pill tier-badge">已禁用</span>' : ''}
+          <span class="pill tier-dark">${escapeHtml(tr('mod_ctx_suffix', { n: Math.round((m.context_window || 128000) / 1000) }))}</span>
+          <span class="pill tier-pro">${escapeHtml(tr('mod_eligible', { n: m.eligible_accounts }))}</span>
+          ${m.reasoning ? `<span class="pill">${escapeHtml(tr('mod_reasoning'))}</span>` : `<span class="pill">${escapeHtml(tr('mod_smart'))}</span>`}
+          ${Array.isArray(m.aliases) && m.aliases.length > 0 ? `<span class="pill">${escapeHtml(tr('mod_compat', { list: m.aliases.join(', ') }))}</span>` : ''}
+          ${m.alias_of ? `<span class="pill tier-badge">${escapeHtml(tr('mod_alias_to', { target: m.alias_of }))}</span>` : ''}
+          ${m.disabled ? `<span class="pill tier-badge">${escapeHtml(tr('mod_disabled_pill'))}</span>` : ''}
         </div>
-        <div class="key-meta">订阅门槛: ${escapeHtml(m.tier_requirement || '')}</div>
+        <div class="key-meta">${escapeHtml(tr('mod_tier_req', { req: tierReqText }))}</div>
         ${effortHtml}
       </article>
       `;
     }).join('');
 
     grid.querySelectorAll('[data-copy-model]').forEach((b) => {
-      b.onclick = () => copyText(b.dataset.copyModel, '已复制模型 ID: ' + b.dataset.copyModel);
+      b.onclick = () => copyText(b.dataset.copyModel, tr('mod_toast_copied', { id: b.dataset.copyModel }));
     });
     grid.querySelectorAll('[data-toggle-model]').forEach((b) => {
       b.onclick = async () => {
@@ -1028,9 +1099,9 @@
             method: 'PATCH',
             body: JSON.stringify({ disabled_models: Array.from(next) }),
           });
-          showToast(next.has(id) ? `已禁用模型 ${id}` : `已重新启用模型 ${id}`);
+          showToast(next.has(id) ? tr('mod_toast_disabled', { id }) : tr('mod_toast_enabled', { id }));
           await refreshOverview();
-        } catch (err) { showToast('更新规则失败: ' + err.message); }
+        } catch (err) { showToast(tr('mod_toast_rule_fail', { msg: err.message })); }
       };
     });
     grid.querySelectorAll('[data-effort-model]').forEach((sel) => {
@@ -1049,16 +1120,15 @@
             method: 'PATCH',
             body: JSON.stringify({ model_efforts: next }),
           });
-          showToast(`已更新 ${id} 思考档位：${val || '默认（high）'}`);
+          showToast(tr('mod_toast_effort_saved', { id, val: val || tr('mod_effort_default') }));
           await refreshOverview();
         } catch (err) {
-          showToast('保存思考档位失败: ' + err.message);
+          showToast(tr('mod_toast_effort_fail', { msg: err.message }));
           sel.disabled = false;
         }
       };
     });
 
-    // Sync alias target selector & quick-test model selector with currently eligible canonical models
     const baseModels = models.filter((m) => !m.alias_of);
     const aliasSelect = $('aliasToSelect');
     if (aliasSelect && baseModels.length > 0) {
@@ -1071,23 +1141,25 @@
     const testSelect = $('testModelSelect');
     if (testSelect && baseModels.length > 0) {
       const prevTest = testSelect.value;
-      testSelect.innerHTML = baseModels.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.id)}（${escapeHtml(m.name || m.id)}）</option>`).join('');
+      testSelect.innerHTML = baseModels.map((m) => {
+        const label = (I18N.getLang() === 'en' || !m.name || m.name === m.id) ? m.id : `${m.id}（${m.name}）`;
+        return `<option value="${escapeHtml(m.id)}">${escapeHtml(label)}</option>`;
+      }).join('');
       if (baseModels.some((m) => m.id === prevTest)) {
         testSelect.value = prevTest;
       }
     }
 
-    // Render custom aliases
     const aliases = settings.model_aliases || {};
     const entries = Object.entries(aliases);
     const listEl = $('aliasList');
     if (entries.length === 0) {
-      listEl.innerHTML = '<span class="key-meta">暂未配置自定义别名。</span>';
+      listEl.innerHTML = `<span class="key-meta">${escapeHtml(tr('mod_alias_empty'))}</span>`;
     } else {
       listEl.innerHTML = entries.map(([from, to]) => `
         <span class="alias-chip">
           <strong>${escapeHtml(from)}</strong> → ${escapeHtml(to)}
-          <button data-del-alias="${escapeHtml(from)}" type="button" title="删除别名">×</button>
+          <button data-del-alias="${escapeHtml(from)}" type="button" title="${escapeHtml(tr('mod_alias_del_title'))}">×</button>
         </span>
       `).join('');
       listEl.querySelectorAll('[data-del-alias]').forEach((btn) => {
@@ -1099,9 +1171,9 @@
               method: 'PATCH',
               body: JSON.stringify({ model_aliases: next }),
             });
-            showToast('已删除别名 ' + btn.dataset.delAlias);
+            showToast(tr('mod_alias_deleted', { name: btn.dataset.delAlias }));
             await refreshOverview();
-          } catch (err) { showToast('删除失败: ' + err.message); }
+          } catch (err) { showToast(tr('delete_failed', { msg: err.message })); }
         };
       });
     }
@@ -1112,36 +1184,36 @@
   if (syncModelsBtn) {
     syncModelsBtn.onclick = async () => {
       syncModelsBtn.disabled = true;
-      showToast('正在从远程拉取最新 models.json...');
+      showToast(tr('mod_toast_syncing'));
       try {
         const res = await api('/api/admin/models/sync', { method: 'POST' });
         if (res.catalog_status) renderCatalogStatus(res.catalog_status);
         if (res.ok) {
-          showToast(`模型目录已同步（共 ${res.catalog_status?.model_count || (res.models || []).length} 个模型）`);
+          showToast(tr('mod_toast_sync_ok', { n: res.catalog_status?.model_count || (res.models || []).length }));
         } else {
-          showToast('远程同步失败，已保留当前目录: ' + (res.error || '网络异常'));
+          showToast(tr('mod_toast_sync_fail', { err: res.error || tr('mod_toast_sync_net_err') }));
         }
         await refreshOverview();
       } catch (err) {
-        showToast('同步模型失败: ' + err.message);
+        showToast(tr('mod_toast_sync_req_fail', { msg: err.message }));
       } finally {
         syncModelsBtn.disabled = false;
       }
     };
   }
   $('btnRefreshModels').onclick = async () => {
-    showToast('正在刷新活跃模型目录...');
+    showToast(tr('mod_toast_refreshing'));
     try {
       const res = await api('/api/console/models/refresh', { method: 'POST' });
-      showToast(`刷新完成，当前可用模型 ${(res.models || []).length} 个`);
+      showToast(tr('mod_toast_refresh_done', { n: (res.models || []).length }));
       await refreshOverview();
-    } catch (err) { showToast('刷新失败: ' + err.message); }
+    } catch (err) { showToast(tr('refresh_failed', { msg: err.message })); }
   };
 
   $('btnAddAlias').onclick = async () => {
     const from = $('aliasFromInput').value.trim();
     const to = $('aliasToSelect').value;
-    if (!from) { showToast('请输入别名名称'); return; }
+    if (!from) { showToast(tr('mod_alias_need_name')); return; }
     const next = Object.assign({}, overview?.settings?.model_aliases || {});
     next[from] = to;
     try {
@@ -1150,56 +1222,56 @@
         body: JSON.stringify({ model_aliases: next }),
       });
       $('aliasFromInput').value = '';
-      showToast(`已添加别名 ${from} → ${to}`);
+      showToast(tr('mod_alias_added', { from, to }));
       await refreshOverview();
-    } catch (err) { showToast('添加失败: ' + err.message); }
+    } catch (err) { showToast(tr('mod_alias_add_fail', { msg: err.message })); }
   };
 
   function renderKeys(keys) {
     const list = $('keysList');
     list.innerHTML = '';
     if (keys.length === 0) {
-      list.innerHTML = '<div class="key-card"><div class="key-prefix">暂无客户端 API Key</div><div class="key-meta">在右上角输入备注并点击「签发新密钥 ↗」创建 vk-... 令牌。</div></div>';
+      list.innerHTML = `<div class="key-card"><div class="key-prefix">${escapeHtml(tr('key_empty_title'))}</div><div class="key-meta">${escapeHtml(tr('key_empty_desc'))}</div></div>`;
       return;
     }
     for (const k of keys) {
       const el = document.createElement('div');
       el.className = 'key-card' + (k.revoked ? ' revoked' : '');
       const createdFmt = formatLocalTime(k.created_at);
-      const lastUsedFmt = k.last_used_at ? formatLocalTime(k.last_used_at) : '尚未使用';
+      const lastUsedFmt = k.last_used_at ? formatLocalTime(k.last_used_at) : tr('key_never_used');
       el.innerHTML = `
         <div class="key-head">
           <strong>${escapeHtml(k.name)}</strong>
-          <span class="pill ${k.revoked ? 'tier-badge' : 'tier-pro'}">${k.revoked ? '已停用' : '已启用'}</span>
+          <span class="pill ${k.revoked ? 'tier-badge' : 'tier-pro'}">${escapeHtml(k.revoked ? tr('key_status_revoked') : tr('key_status_active'))}</span>
         </div>
         <div class="key-prefix">${escapeHtml(k.prefix)}</div>
-        <div class="key-meta">创建: ${escapeHtml(createdFmt)}</div>
-        <div class="key-meta">最近使用: ${escapeHtml(lastUsedFmt)}</div>
+        <div class="key-meta">${escapeHtml(tr('key_created', { time: createdFmt }))}</div>
+        <div class="key-meta">${escapeHtml(tr('key_last_used', { time: lastUsedFmt }))}</div>
         <div class="key-actions">
-          <button class="btn-mini-accent" data-copy-key="${escapeHtml(k.id)}" type="button">复制密钥</button>
-          <button class="btn-mini-outline" data-rename="${escapeHtml(k.id)}" type="button">改备注</button>
-          <button class="btn-mini-outline" data-toggle="${escapeHtml(k.id)}" type="button">${k.revoked ? '重新启用' : '停用'}</button>
-          <button class="btn-mini-badge" data-del="${escapeHtml(k.id)}" type="button">删除</button>
+          <button class="btn-mini-accent" data-copy-key="${escapeHtml(k.id)}" type="button">${escapeHtml(tr('key_btn_copy'))}</button>
+          <button class="btn-mini-outline" data-rename="${escapeHtml(k.id)}" type="button">${escapeHtml(tr('key_btn_rename'))}</button>
+          <button class="btn-mini-outline" data-toggle="${escapeHtml(k.id)}" type="button">${escapeHtml(k.revoked ? tr('key_btn_reenable') : tr('key_btn_disable'))}</button>
+          <button class="btn-mini-badge" data-del="${escapeHtml(k.id)}" type="button">${escapeHtml(tr('key_btn_delete'))}</button>
         </div>
       `;
       el.querySelector('[data-copy-key]').onclick = () => {
         if (k.secret) {
-          copyText(k.secret, '已复制密钥');
+          copyText(k.secret, tr('key_toast_copied'));
         } else {
-          showToast('该旧密钥签发时未保存明文，请重新签发一把新密钥');
+          showToast(tr('key_toast_no_secret'));
         }
       };
       el.querySelector('[data-rename]').onclick = async () => {
-        const nextName = prompt('输入新的密钥备注名：', k.name);
+        const nextName = prompt(tr('key_prompt_rename'), k.name);
         if (!nextName || nextName.trim() === k.name) return;
         try {
           await api('/api/console/keys/' + encodeURIComponent(k.id), {
             method: 'PATCH',
             body: JSON.stringify({ name: nextName.trim() }),
           });
-          showToast('密钥备注已更新');
+          showToast(tr('key_toast_renamed'));
           await refreshOverview();
-        } catch (err) { showToast('更新失败: ' + err.message); }
+        } catch (err) { showToast(tr('key_toast_rename_fail', { msg: err.message })); }
       };
       el.querySelector('[data-toggle]').onclick = async () => {
         try {
@@ -1207,17 +1279,17 @@
             method: 'PATCH',
             body: JSON.stringify({ enabled: Boolean(k.revoked) }),
           });
-          showToast(k.revoked ? '密钥已重新启用' : '密钥已停用');
+          showToast(k.revoked ? tr('key_toast_enabled') : tr('key_toast_disabled'));
           await refreshOverview();
-        } catch (err) { showToast('操作失败: ' + err.message); }
+        } catch (err) { showToast(tr('op_failed', { msg: err.message })); }
       };
       el.querySelector('[data-del]').onclick = async () => {
-        if (!confirm(`确认永久删除密钥 "${k.name}"？`)) return;
+        if (!confirm(tr('key_confirm_delete', { name: k.name }))) return;
         try {
           await api('/api/console/keys/' + encodeURIComponent(k.id), { method: 'DELETE' });
-          showToast('密钥已删除');
+          showToast(tr('key_toast_deleted'));
           await refreshOverview();
-        } catch (err) { showToast('删除失败: ' + err.message); }
+        } catch (err) { showToast(tr('delete_failed', { msg: err.message })); }
       };
       list.appendChild(el);
     }
@@ -1235,7 +1307,12 @@
     $('setProxy').value = s.outbound_proxy || '';
     const pc = overview.prefix_cache || {};
     const savedKB = Math.round((pc.saved_wire_bytes || 0) / 1024);
-    $('cacheStatsNote').textContent = `命中 ${pc.hits || 0} 次 · 缓存会话 ${pc.entries || 0}/${pc.max_entries || 160} 条 · 节省 ${savedKB} KB`;
+    $('cacheStatsNote').textContent = tr('set_cache_stats', {
+      hits: pc.hits || 0,
+      entries: pc.entries || 0,
+      max: pc.max_entries || 160,
+      kb: savedKB,
+    });
   }
 
   // Logs Tab
@@ -1246,7 +1323,7 @@
       const entries = res.entries || [];
       const term = $('logTerminal');
       if (entries.length === 0) {
-        term.innerHTML = '<div style="opacity:0.7">暂无符合条件的运行日志。</div>';
+        term.innerHTML = `<div style="opacity:0.7">${escapeHtml(tr('log_empty'))}</div>`;
         return;
       }
       term.innerHTML = entries.map((e) => `
@@ -1275,26 +1352,26 @@
   $('btnClearLogs').onclick = async () => {
     try {
       await api('/api/console/logs', { method: 'DELETE' });
-      showToast('运行日志已清空');
+      showToast(tr('log_cleared'));
       await refreshLogs();
-    } catch (err) { showToast('清空失败: ' + err.message); }
+    } catch (err) { showToast(tr('usage_clear_failed', { msg: err.message })); }
   };
 
   // Account Actions
   $('btnRefreshAllAccounts').onclick = async () => {
     const btn = $('btnRefreshAllAccounts');
     btn.disabled = true;
-    btn.textContent = '刷新中...';
-    showToast('正在并发刷新全部已启用账号的等级与额度...');
+    btn.textContent = tr('acc_refreshing');
+    showToast(tr('acc_toast_refresh_all_start'));
     try {
       const res = await api('/api/console/accounts/refresh-all', { method: 'POST' });
-      showToast(`全部额度刷新完成：成功 ${res.success} / ${res.total}`);
+      showToast(tr('acc_toast_refresh_all_done', { ok: res.success, total: res.total }));
       await refreshOverview();
     } catch (err) {
-      showToast('刷新全部额度失败：' + err.message);
+      showToast(tr('acc_toast_refresh_all_fail', { msg: err.message }));
     } finally {
       btn.disabled = false;
-      btn.textContent = '刷新全部额度 ↻';
+      btn.textContent = tr('acc_btn_refresh_all');
     }
   };
 
@@ -1305,9 +1382,9 @@
         method: 'PATCH',
         body: JSON.stringify({ label: $('editLabelInput').value }),
       });
-      showToast('备注已更新');
+      showToast(tr('acc_toast_label_saved'));
       await refreshOverview();
-    } catch (err) { showToast('保存失败: ' + err.message); }
+    } catch (err) { showToast(tr('save_failed', { msg: err.message })); }
   };
 
   $('btnToggleEnable').onclick = async () => {
@@ -1318,35 +1395,35 @@
         method: 'PATCH',
         body: JSON.stringify({ enabled: !acc.enabled }),
       });
-      showToast(acc.enabled ? '账号已暂停' : '账号已启用');
+      showToast(acc.enabled ? tr('acc_toast_paused') : tr('acc_toast_enabled'));
       await refreshOverview();
-    } catch (err) { showToast('切换失败: ' + err.message); }
+    } catch (err) { showToast(tr('acc_toast_toggle_fail', { msg: err.message })); }
   };
 
   $('btnRefreshAccount').onclick = async () => {
     if (!selectedAccountId) return;
-    showToast('正在探测等级与配额...');
+    showToast(tr('acc_toast_probe_start'));
     try {
       await api('/api/console/accounts/' + encodeURIComponent(selectedAccountId) + '/refresh', { method: 'POST' });
-      showToast('单号探测完成');
+      showToast(tr('acc_toast_probe_done'));
       await refreshOverview();
-    } catch (err) { showToast('探测失败: ' + err.message); }
+    } catch (err) { showToast(tr('acc_toast_probe_fail', { msg: err.message })); }
   };
 
   $('btnAcceptTerms').onclick = async () => {
     if (!selectedAccountId) return;
     try {
       await api('/api/console/accounts/' + encodeURIComponent(selectedAccountId) + '/terms', { method: 'POST' });
-      showToast('服务条款已确认');
+      showToast(tr('acc_toast_terms_ok'));
       await refreshOverview();
-    } catch (err) { showToast('条款确认失败: ' + err.message); }
+    } catch (err) { showToast(tr('acc_toast_terms_fail', { msg: err.message })); }
   };
 
   $('btnRunTest').onclick = async () => {
     if (!selectedAccountId) return;
     const out = $('testOutput');
     out.hidden = false;
-    out.textContent = '正在发送对话探测请求...';
+    out.textContent = tr('acc_test_sending');
     try {
       const res = await api('/api/console/accounts/' + encodeURIComponent(selectedAccountId) + '/test', {
         method: 'POST',
@@ -1364,13 +1441,13 @@
 
   $('btnDeleteAccount').onclick = async () => {
     if (!selectedAccountId) return;
-    if (!confirm('确认永久删除该账号？')) return;
+    if (!confirm(tr('acc_confirm_delete_this'))) return;
     try {
       await api('/api/console/accounts/' + encodeURIComponent(selectedAccountId), { method: 'DELETE' });
       selectedAccountId = null;
-      showToast('账号已删除');
+      showToast(tr('acc_toast_deleted'));
       await refreshOverview();
-    } catch (err) { showToast('删除失败: ' + err.message); }
+    } catch (err) { showToast(tr('delete_failed', { msg: err.message })); }
   };
 
   // API Key Ticket
@@ -1378,25 +1455,25 @@
     try {
       const data = await api('/api/console/keys', {
         method: 'POST',
-        body: JSON.stringify({ name: $('newKeyName').value.trim() || '默认密钥' }),
+        body: JSON.stringify({ name: $('newKeyName').value.trim() || tr('key_default_name') }),
       });
       $('newKeyName').value = '';
-      $('keyTicketMeta').textContent = `标签: ${data.key.name} · 仅展示这一次，请立即复制保存。`;
+      $('keyTicketMeta').textContent = tr('key_dlg_meta', { name: data.key.name });
       $('keyTicketValue').textContent = data.plaintext;
       $('keyTicketDialog').showModal();
       await refreshOverview();
-    } catch (err) { showToast('签发失败: ' + err.message); }
+    } catch (err) { showToast(tr('key_toast_create_fail', { msg: err.message })); }
   };
-  $('btnCopyKey').onclick = () => copyText($('keyTicketValue').textContent, '已复制 API Key');
+  $('btnCopyKey').onclick = () => copyText($('keyTicketValue').textContent, tr('key_toast_api_copied'));
   $('btnCopyKeySnippet').onclick = () => {
     const base = window.location.origin;
-    copyText(`set ANTHROPIC_BASE_URL=${base}\nset ANTHROPIC_AUTH_TOKEN=${$('keyTicketValue').textContent}\nset ANTHROPIC_MODEL=gemini-neon`, '已复制 Claude Code 配置');
+    copyText(`set ANTHROPIC_BASE_URL=${base}\nset ANTHROPIC_AUTH_TOKEN=${$('keyTicketValue').textContent}\nset ANTHROPIC_MODEL=gemini-neon`, tr('key_toast_claude_copied'));
   };
   $('btnCloseKeyTicket').onclick = () => $('keyTicketDialog').close();
   if ($('btnKeyDialogX')) $('btnKeyDialogX').onclick = () => $('keyTicketDialog').close();
   if ($('btnQuotaDialogX')) $('btnQuotaDialogX').onclick = () => $('quotaDetailDialog').close();
 
-  // Settings Save + Proxy Test + Change Password
+  // Settings Save + Proxy Test + Change Password + Updates
   let latestUpdateStatus = null;
   let autoPromptedUpdateVer = '';
 
@@ -1423,33 +1500,35 @@
 
     if (navBadge) {
       navBadge.hidden = !hasUpd;
-      if (hasUpd) navBadge.textContent = '发现新版 ' + st.latest_version;
+      if (hasUpd) navBadge.textContent = tr('nav_update_badge_ver', { ver: st.latest_version });
     }
     if (mobBanner) {
       mobBanner.hidden = !hasUpd;
       if (hasUpd && $('mobileUpdateText')) {
-        $('mobileUpdateText').textContent = `发现新版 ${st.latest_version}（当前 ${st.current_version || 'v1.2.4'}）`;
+        $('mobileUpdateText').textContent = tr('mob_upd_ver', {
+          latest: st.latest_version,
+          cur: st.current_version || 'v1.3.0',
+        });
       }
     }
     if (openBtn) {
       openBtn.hidden = !hasUpd;
-      if (hasUpd) openBtn.textContent = `查看 ${st.latest_version} ↗`;
+      if (hasUpd) openBtn.textContent = tr('set_upd_btn_view_ver', { ver: st.latest_version });
     }
     if (metaEl) {
       if (!st.enabled) {
-        metaEl.textContent = '已禁用在线更新检查';
+        metaEl.textContent = tr('set_upd_disabled');
       } else if (hasUpd) {
-        metaEl.textContent = `发现新版本 ${st.latest_version}`;
+        metaEl.textContent = tr('set_upd_found', { ver: st.latest_version });
       } else if (st.last_error) {
-        metaEl.textContent = `检查失败：${st.last_error}`;
+        metaEl.textContent = tr('set_upd_failed', { err: st.last_error });
       } else if (st.checked_at) {
-        metaEl.textContent = `已是最新版本（上次检查：${formatLocalTime(st.checked_at)}）`;
+        metaEl.textContent = tr('set_upd_latest', { time: formatLocalTime(st.checked_at) });
       } else {
-        metaEl.textContent = '后台静默检查中...';
+        metaEl.textContent = tr('set_upd_checking_bg');
       }
     }
 
-    // 发现新版本且当前无其他弹窗打开时，直接主动弹出更新详情弹窗（同一版本每会话仅自动弹一次）
     if (allowAutoPopup && hasUpd && autoPromptedUpdateVer !== st.latest_version) {
       if (!document.querySelector('dialog[open]')) {
         autoPromptedUpdateVer = st.latest_version;
@@ -1461,15 +1540,17 @@
   function openUpdateModal(st) {
     const data = st || latestUpdateStatus;
     if (!data) return;
-    $('updateModalTitle').textContent = data.has_update ? `发现新版本 ${data.latest_version}` : '当前已是最新版本';
-    $('updateCurVer').textContent = data.current_version || 'v1.2.4';
-    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.2.4';
-    const pubText = data.published_at ? `发布时间：${formatLocalTime(data.published_at)}` : '';
+    $('updateModalTitle').textContent = data.has_update
+      ? tr('upd_dlg_title_ver', { ver: data.latest_version })
+      : tr('upd_dlg_title_latest');
+    $('updateCurVer').textContent = data.current_version || 'v1.3.0';
+    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.3.0';
+    const pubText = data.published_at ? tr('upd_dlg_pub', { time: formatLocalTime(data.published_at) }) : '';
     const titleText = data.release_name ? `${data.release_name}` : '';
     $('updateReleaseMeta').textContent = [titleText, pubText].filter(Boolean).join(' · ') || (data.repo || '');
     $('updateReleaseNotes').textContent = (data.release_notes && data.release_notes.trim())
       ? data.release_notes.trim()
-      : '请点击下方「前往下载」查看 GitHub Release 完整更新说明与安装包。';
+      : tr('upd_dlg_notes_fallback');
     const dlBtn = $('btnUpdateDownload');
     dlBtn.onclick = () => openExternalLink(data.release_url || data.repo_url || 'https://github.com/VVVVVVVILK/Robin2API/releases');
     if (!$('updateDialog').open) {
@@ -1482,7 +1563,7 @@
       const st = await api('/api/admin/update');
       renderUpdateStatus(st, allowAutoPopup);
     } catch {
-      // 静默忽略，不影响主界面使用
+      // silently ignore
     }
   }
 
@@ -1495,26 +1576,26 @@
     $('btnCheckUpdate').onclick = async () => {
       const btn = $('btnCheckUpdate');
       btn.disabled = true;
-      btn.textContent = '检查中...';
+      btn.textContent = tr('set_upd_btn_checking');
       try {
         const st = await api('/api/admin/update/check', { method: 'POST' });
         renderUpdateStatus(st);
         if (st.has_update) {
           openUpdateModal(st);
         } else if (st.throttled) {
-          showToast('检查过于频繁，请 30 秒后再试');
+          showToast(tr('set_upd_toast_throttled'));
         } else if (!st.enabled) {
-          showToast('更新检查已通过环境变量关闭');
+          showToast(tr('set_upd_toast_disabled'));
         } else if (st.last_error || !st.checked_at) {
-          showToast(`检查更新失败：${st.last_error || '无法连接 GitHub'}`);
+          showToast(tr('set_upd_toast_fail', { err: st.last_error || tr('set_upd_toast_cant_connect') }));
         } else {
-          showToast(`当前 ${st.current_version} 已是最新版本`);
+          showToast(tr('set_upd_toast_latest', { ver: st.current_version }));
         }
       } catch (err) {
-        showToast('检查更新失败: ' + err.message);
+        showToast(tr('set_upd_toast_fail', { err: err.message }));
       } finally {
         btn.disabled = false;
-        btn.textContent = '检查更新 ↻';
+        btn.textContent = tr('set_upd_btn_check');
       }
     };
   }
@@ -1536,28 +1617,28 @@
         }),
       });
       const toast = $('settingsToast');
-      toast.textContent = '✓ 系统设置已保存并立即生效。';
+      toast.textContent = tr('set_saved_toast');
       toast.hidden = false;
       setTimeout(() => { toast.hidden = true; }, 3000);
       await refreshOverview();
-    } catch (err) { showToast('保存失败: ' + err.message); }
+    } catch (err) { showToast(tr('save_failed', { msg: err.message })); }
   };
 
   $('btnTestProxy').onclick = async () => {
     const resEl = $('proxyTestResult');
-    resEl.textContent = '正在测速连通性...';
+    resEl.textContent = tr('set_proxy_testing');
     try {
       const res = await api('/api/console/proxy/test', {
         method: 'POST',
         body: JSON.stringify({ proxy_url: $('setProxy').value.trim() }),
       });
       if (res.ok) {
-        resEl.textContent = `✓ 连通正常 (HTTP ${res.http_status} · ${res.latency_ms} ms)`;
+        resEl.textContent = tr('set_proxy_ok', { status: res.http_status, ms: res.latency_ms });
       } else {
-        resEl.textContent = `✗ 连通失败 (${res.latency_ms} ms): ${res.error}`;
+        resEl.textContent = tr('set_proxy_fail', { ms: res.latency_ms, err: res.error });
       }
     } catch (err) {
-      resEl.textContent = '✗ 测活请求异常: ' + err.message;
+      resEl.textContent = tr('set_proxy_err', { msg: err.message });
     }
   };
 
@@ -1566,25 +1647,28 @@
     const cur = $('curPwInput').value;
     const np = $('newPwInput').value;
     const cf = $('confirmPwInput').value;
-    if (np !== cf) { showToast('两次输入的新密码不一致'); return; }
+    if (np !== cf) { showToast(tr('set_pw_mismatch')); return; }
     try {
-      await api('/api/console/auth/password', {
+      const res = await api('/api/console/auth/password', {
         method: 'POST',
         body: JSON.stringify({ current_password: cur, new_password: np }),
       });
+      if (res && res.csrf_token) {
+        csrfToken = res.csrf_token;
+      }
       $('curPwInput').value = '';
       $('newPwInput').value = '';
       $('confirmPwInput').value = '';
-      showToast('管理员密码已更新');
-    } catch (err) { showToast('修改失败: ' + err.message); }
+      showToast(tr('set_pw_updated'));
+    } catch (err) { showToast(tr('set_pw_fail', { msg: err.message })); }
   };
 
   // 手动粘贴回调完成 Google 账号授权
   async function startOAuthFlow(targetAccountId = '') {
     activeFlowId = null;
-    $('oauthTicketTitle').textContent = targetAccountId ? '重新授权 Google 账号' : 'Google 账号授权';
-    $('oauthTicketStatus').textContent = '正在生成 Google 授权链接...';
-    $('oauthAuthUrlDisplay').textContent = '生成中...';
+    $('oauthTicketTitle').textContent = targetAccountId ? tr('oauth_title_reauth') : tr('oauth_title');
+    $('oauthTicketStatus').textContent = tr('oauth_status_gen');
+    $('oauthAuthUrlDisplay').textContent = tr('oauth_url_gen');
     $('oauthOpenLink').href = '#';
     $('oauthCallbackInput').value = '';
     $('oauthCallbackErr').hidden = true;
@@ -1601,20 +1685,20 @@
       activeFlowId = data.flow_id;
       $('oauthAuthUrlDisplay').textContent = data.authorization_url;
       $('oauthOpenLink').href = data.authorization_url;
-      $('oauthTicketStatus').textContent = '步骤 1：点击下方「打开授权页 ↗」在浏览器登录 Google（跳转至本地地址提示无法访问属正常现象，直接复制地址栏粘贴到步骤 2 即可）。';
+      $('oauthTicketStatus').textContent = tr('oauth_status_ready');
       if (window.innerWidth > 768 && !window.RobinAndroid) {
         $('oauthCallbackInput').focus();
       }
     } catch (err) {
-      $('oauthTicketStatus').textContent = '启动授权失败: ' + err.message;
-      $('oauthAuthUrlDisplay').textContent = '生成失败，请刷新或重试';
+      $('oauthTicketStatus').textContent = tr('oauth_status_fail', { msg: err.message });
+      $('oauthAuthUrlDisplay').textContent = tr('oauth_url_fail');
     }
   }
 
   $('btnStartOAuthMain').onclick = () => startOAuthFlow('');
   $('btnNewOAuthPanel').onclick = () => startOAuthFlow('');
   $('btnReconnect').onclick = () => { if (selectedAccountId) startOAuthFlow(selectedAccountId); };
-  $('btnCopyOAuthUrl').onclick = () => copyText($('oauthAuthUrlDisplay').textContent, '已复制授权链接');
+  $('btnCopyOAuthUrl').onclick = () => copyText($('oauthAuthUrlDisplay').textContent, tr('oauth_toast_copied'));
   $('oauthOpenLink').addEventListener('click', (ev) => {
     const href = $('oauthOpenLink').href;
     if (href && href !== '#' && window.RobinAndroid && typeof window.RobinAndroid.openExternalUrl === 'function') {
@@ -1625,20 +1709,20 @@
 
   async function submitManualCallback() {
     if (!activeFlowId) {
-      $('oauthCallbackErr').textContent = '授权链接尚未就绪，请关闭后重新点击授权';
+      $('oauthCallbackErr').textContent = tr('oauth_err_not_ready');
       $('oauthCallbackErr').hidden = false;
       return;
     }
     $('oauthCallbackErr').hidden = true;
     const raw = $('oauthCallbackInput').value.trim();
     if (!raw) {
-      $('oauthCallbackErr').textContent = '请先粘贴浏览器地址栏的完整回调 URL';
+      $('oauthCallbackErr').textContent = tr('oauth_err_empty_url');
       $('oauthCallbackErr').hidden = false;
       return;
     }
     const submitBtn = $('btnSubmitCallback');
     submitBtn.disabled = true;
-    submitBtn.textContent = '正在换取凭据并入池...';
+    submitBtn.textContent = tr('oauth_btn_submitting');
     try {
       const res = await api('/api/console/accounts/oauth/' + encodeURIComponent(activeFlowId) + '/callback', {
         method: 'POST',
@@ -1651,19 +1735,19 @@
         activeFlowId = null;
         $('oauthCallbackInput').value = '';
         $('oauthTicketDialog').close();
-        showToast('Google 账号授权成功: ' + (res.account?.email || ''));
+        showToast(tr('oauth_toast_ok', { email: res.account?.email || '' }));
         await refreshOverview();
       } else {
-        $('oauthCallbackErr').textContent = '授权未完成，请重试';
+        $('oauthCallbackErr').textContent = tr('oauth_err_incomplete');
         $('oauthCallbackErr').hidden = false;
       }
     } catch (err) {
       const msg = String(err.message || '');
-      $('oauthCallbackErr').textContent = (err.code && !msg.startsWith(err.code)) ? `${err.code}：${msg}` : (msg || '授权失败，请重试');
+      $('oauthCallbackErr').textContent = (err.code && !msg.startsWith(err.code)) ? `${err.code}: ${msg}` : (msg || tr('oauth_err_generic'));
       $('oauthCallbackErr').hidden = false;
     } finally {
       submitBtn.disabled = false;
-      submitBtn.textContent = '提交回调完成授权';
+      submitBtn.textContent = tr('oauth_btn_submit');
     }
   }
 
@@ -1682,6 +1766,7 @@
   $('btnCancelOAuth').onclick = cancelOAuthDialog;
   if ($('btnOAuthDialogX')) $('btnOAuthDialogX').onclick = cancelOAuthDialog;
 
+  initI18n();
   initTheme();
   checkAuth();
 })();

@@ -2,9 +2,11 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -599,4 +601,108 @@ func TestEngineOmitsTemporaryChatField31AndDeletesOneShotConversation(t *testing
 	if deleteCount.Load() != 1 {
 		t.Fatalf("prefix-cached conversation must NOT be deleted, deleteCount=%d", deleteCount.Load())
 	}
+}
+
+func TestDeleteConversationBoundedWorkerQueueBurstDropAndShutdown(t *testing.T) {
+	// 1. 突发 32 个清理任务（大于 8 个固定 worker）：经有界队列全部消化，零丢弃，Shutdown 优雅排空退出
+	var handled atomic.Int32
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.RPCDeleteConversation {
+			time.Sleep(10 * time.Millisecond)
+			handled.Add(1)
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "0")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer fastSrv.Close()
+
+	eng1 := newTestEngine(t, fastSrv)
+	eng1.RPC.Origin = fastSrv.URL
+	eng1.RPC.HTTPClient = fastSrv.Client()
+	const burst = 32
+	for i := 0; i < burst; i++ {
+		if !eng1.enqueueDeleteConversation(eng1.RPC, "tok", fmt.Sprintf("conv-burst-%d", i)) {
+			t.Fatalf("burst task %d unexpectedly dropped", i)
+		}
+	}
+	eng1.Shutdown()
+	if got := handled.Load(); got != burst {
+		t.Fatalf("expected all %d burst deletes drained before Shutdown returned, got %d", burst, got)
+	}
+	// 停机后再次入队直接返回 false，不 panic
+	if eng1.enqueueDeleteConversation(eng1.RPC, "tok", "conv-after-shutdown") {
+		t.Fatal("enqueue after Shutdown must return false")
+	}
+
+	// 2. 上游卡死 + 队列满时：入队立即可返不阻塞并触发 Debug 日志；Shutdown 超时后强制取消且不泄漏协程
+	blocked := make(chan struct{})
+	var startedWorkers atomic.Int32
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedWorkers.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-blocked:
+		}
+	}))
+	defer func() {
+		close(blocked)
+		stallSrv.Close()
+	}()
+
+	eng2 := newTestEngine(t, stallSrv)
+	eng2.RPC.Origin = stallSrv.URL
+	eng2.RPC.HTTPClient = stallSrv.Client()
+	eng2.deleteWorkerCount = 2
+	eng2.deleteQueueCap = 4
+	eng2.deleteShutdownGrace = 80 * time.Millisecond
+	var dropLogs atomic.Int32
+	eng2.DebugLog = func(mod, format string, args ...any) {
+		if strings.Contains(format, "清理队列已满") {
+			dropLogs.Add(1)
+		}
+	}
+
+	// 先填满 2 个 worker 并确认均已进入卡死上游
+	for i := 0; i < 2; i++ {
+		eng2.enqueueDeleteConversation(eng2.RPC, "tok", fmt.Sprintf("conv-stall-w%d", i))
+	}
+	waitDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(waitDeadline) && startedWorkers.Load() < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if startedWorkers.Load() < 2 {
+		t.Fatalf("expected 2 workers stalled in upstream, got %d", startedWorkers.Load())
+	}
+
+	// 填满 cap=4 的缓冲队列并继续突发投递 10 条，验证完全非阻塞且记录 Debug 丢弃日志
+	start := time.Now()
+	accepted, dropped := 0, 0
+	for i := 0; i < 14; i++ {
+		if eng2.enqueueDeleteConversation(eng2.RPC, "tok", fmt.Sprintf("conv-stall-q%d", i)) {
+			accepted++
+		} else {
+			dropped++
+		}
+	}
+	if time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("enqueue blocked when queue was full: elapsed=%v", time.Since(start))
+	}
+	if accepted != 4 || dropped != 10 {
+		t.Fatalf("expected accepted=4 dropped=10, got accepted=%d dropped=%d", accepted, dropped)
+	}
+	if dropLogs.Load() != 10 {
+		t.Fatalf("expected 10 Debug drop logs, got %d", dropLogs.Load())
+	}
+
+	// Shutdown 应在 grace 后取消卡死请求并干净回收全部 worker（二次调用幂等）
+	shutStart := time.Now()
+	eng2.Shutdown()
+	eng2.Shutdown()
+	if time.Since(shutStart) > time.Second {
+		t.Fatalf("Shutdown hung on stalled delete workers: elapsed=%v", time.Since(shutStart))
+	}
+	runtime.Gosched()
 }

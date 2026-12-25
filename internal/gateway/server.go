@@ -5,6 +5,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -18,17 +19,25 @@ import (
 )
 
 // Version 为 Robin2API 当前发布版本号。
-const Version = "1.2.4"
+const Version = "1.3.0"
+
+// BuildCommit 与 BuildTime 可通过 -ldflags -X 注入，便于版本溯源。
+var (
+	BuildCommit = ""
+	BuildTime   = ""
+)
 
 // Server 统一提供 OpenAI、Responses、Anthropic Messages、MCP、管理台 API 与内嵌网页端。
 type Server struct {
-	Engine       *engine.Engine
-	Logger       *logging.Logger
-	Updater      *updater.Checker
-	Usage        *usage.Tracker
-	StartedAt    time.Time
-	UserInfoURL  string // optional override for tests
-	ProxyTestURL string // optional override for tests
+	responses         responseHistory
+	Engine            *engine.Engine
+	Logger            *logging.Logger
+	Updater           *updater.Checker
+	Usage             *usage.Tracker
+	StartedAt         time.Time
+	UserInfoURL       string // optional override for tests
+	ProxyTestURL      string // optional override for tests
+	TrustProxyHeaders bool   // 仅在显式开启（ROBIN_TRUST_PROXY_HEADERS=1）且来源为回环/私网地址时信任反代头
 
 	handler       http.Handler
 	sessionMu     sync.Mutex
@@ -39,6 +48,8 @@ type Server struct {
 	reqDay        string
 	todayRequests int64
 	totalRequests int64
+	loginMu       sync.Mutex
+	loginFails    map[string][]time.Time
 }
 
 // NewServer 创建并装配默认日志配置的 HTTP 网关服务。
@@ -63,14 +74,20 @@ func NewServerWithLogger(eng *engine.Engine, logger *logging.Logger) *Server {
 			usageTracker = ut
 		}
 	}
+	if eng != nil {
+		eng.DebugLog = logger.Debug
+	}
+	trustProxyEnv := strings.TrimSpace(os.Getenv("ROBIN_TRUST_PROXY_HEADERS"))
 	s := &Server{
-		Engine:    eng,
-		Logger:    logger,
-		Updater:   updater.NewChecker(Version, updater.ResolveRepoFromEnv(), updClient, logger),
-		Usage:     usageTracker,
-		StartedAt: time.Now(),
-		sessions:  make(map[string]*adminSession),
-		flows:     make(map[string]*managedOAuthFlow),
+		Engine:            eng,
+		Logger:            logger,
+		Updater:           updater.NewChecker(Version, updater.ResolveRepoFromEnv(), updClient, logger),
+		Usage:             usageTracker,
+		StartedAt:         time.Now(),
+		TrustProxyHeaders: trustProxyEnv == "1" || strings.EqualFold(trustProxyEnv, "true"),
+		sessions:          make(map[string]*adminSession),
+		flows:             make(map[string]*managedOAuthFlow),
+		loginFails:        make(map[string][]time.Time),
 	}
 	mux := http.NewServeMux()
 
@@ -131,8 +148,9 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
-// CloseFlows 在服务优雅停机时取消所有进行中的 OAuth 授权会话。
+// CloseFlows 在服务优雅停机时取消所有进行中的 OAuth 授权会话并清理内存响应历史定时器。
 func (s *Server) CloseFlows() {
+	s.responses.close()
 	s.flowMu.Lock()
 	flows := make([]*managedOAuthFlow, 0, len(s.flows))
 	for _, f := range s.flows {
@@ -146,12 +164,39 @@ func (s *Server) CloseFlows() {
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	statusCode := http.StatusOK
+	payload := map[string]any{
 		"status":     "ok",
 		"service":    "robin2api",
 		"version":    Version,
 		"uptime_sec": int64(time.Since(s.StartedAt).Seconds()),
-	})
+	}
+	if BuildCommit != "" {
+		payload["commit"] = BuildCommit
+	}
+	if BuildTime != "" {
+		payload["build_time"] = BuildTime
+	}
+
+	readyAccounts := 0
+	storeHealthy := s.Engine != nil && s.Engine.Store != nil
+	if storeHealthy {
+		for _, acc := range s.Engine.Store.ListAccounts() {
+			if acc != nil && acc.Enabled && (acc.AccessToken != "" || acc.RefreshToken != "") {
+				readyAccounts++
+			}
+		}
+	}
+	payload["store_ok"] = storeHealthy
+	payload["ready_accounts"] = readyAccounts
+
+	if strictParam := strings.TrimSpace(r.URL.Query().Get("strict")); strictParam == "1" || strings.EqualFold(strictParam, "true") {
+		if !storeHealthy || readyAccounts == 0 {
+			payload["status"] = "degraded"
+			statusCode = http.StatusServiceUnavailable
+		}
+	}
+	writeJSON(w, statusCode, payload)
 }
 
 func (s *Server) recordTurnUsage(protocol string, res *engine.TurnResult) {
@@ -226,6 +271,7 @@ func securityMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
 }

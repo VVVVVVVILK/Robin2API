@@ -44,7 +44,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	parsed, err := translator.ParseAnthropicRequest(rawBody, maxImages)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeAnthropicProtoError(w, err)
 		return
 	}
 	spec, suffixEffort, validModel, disabledModel := s.resolveRequestedModel(parsed.Model)
@@ -67,17 +67,22 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	policy, err := toolproto.CompilePolicy(parsed.Tools, parsed.ToolChoice)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeAnthropicProtoError(w, err)
 		return
 	}
+	policy.SingleCall = parsed.DisableParallelToolUse
 	rf, err := toolproto.NormalizeResponseFormat(parsed.ResponseFormat)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeAnthropicProtoError(w, err)
+		return
+	}
+	if err := validateToolHistoryLenient(parsed.Messages); err != nil {
+		writeAnthropicProtoError(w, err)
 		return
 	}
 	sysPrompt, fullPrompt, err := assembleTurnPrompt(parsed.Messages, policy, rf)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeAnthropicProtoError(w, err)
 		return
 	}
 
@@ -167,6 +172,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			writeAnthropicTurnError(w, err)
 			return
 		}
+		for _, frame := range sw.EmitCloseOpenText() {
+			_ = sk.WriteChunk(frame)
+		}
 		errPayload, _ := json.Marshal(map[string]any{
 			"type": "error",
 			"error": map[string]any{
@@ -195,6 +203,27 @@ func writeAnthropicError(w http.ResponseWriter, status int, errType, message str
 			"message": message,
 		},
 	})
+}
+
+func writeAnthropicProtoError(w http.ResponseWriter, err error) {
+	var pe *toolproto.ProtoError
+	if errors.As(err, &pe) {
+		status := pe.Status
+		if status <= 0 {
+			status = http.StatusBadRequest
+		}
+		errType := "invalid_request_error"
+		if status >= 500 {
+			errType = "api_error"
+		}
+		msg := pe.Message
+		if pe.Code != "" {
+			msg = "[" + pe.Code + "] " + pe.Message
+		}
+		writeAnthropicError(w, status, errType, msg)
+		return
+	}
+	writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 }
 
 func anthropicErrorType(err error) string {

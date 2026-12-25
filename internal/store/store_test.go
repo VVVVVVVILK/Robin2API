@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -195,5 +196,125 @@ func TestStoreOpenHealsLegacyRejectedModelStates(t *testing.T) {
 	acc2, _ := s2.GetAccount("acc_pro_dirty")
 	if _, hasRejected := acc2.ModelStates["gemini-neon"]; hasRejected {
 		t.Fatalf("healed state did not persist across reload: %+v", acc2.ModelStates)
+	}
+}
+
+func TestUpdateSettingsNoopAfterNormalizationDoesNotWriteOrAudit(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir, "admin-pass-123")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	statePath := filepath.Join(dir, "state.json")
+	rawBefore, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("ReadFile state.json: %v", err)
+	}
+	auditBefore := len(s.AuditEvents())
+
+	// 模拟重复启动时传入越界/无效环境变量值，归一化后与当前默认值等价，不应写盘或刷 audit_log
+	for i := 0; i < 3; i++ {
+		cfg, err := s.UpdateSettings(func(cfg *Settings) error {
+			cfg.QueueWaitMs = 50            // < 100ms -> 归一化为 0
+			cfg.QueueMaxPending = 999       // > 32 -> 归一化为默认 16
+			cfg.PostTextIdleGraceMs = 500   // < 3000ms -> 归一化为默认 30000
+			cfg.DowngradeBackoffRetries = 9 // > 2 -> 归一化为 0
+			cfg.LogLevel = "INVALID_LEVEL"  // 非法值 -> 归一化为 info
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("UpdateSettings noop #%d: %v", i, err)
+		}
+		if cfg.QueueWaitMs != 0 || cfg.PostTextIdleGraceMs != 30000 || cfg.LogLevel != "info" {
+			t.Fatalf("unexpected normalized settings: %+v", cfg)
+		}
+	}
+	if got := len(s.AuditEvents()); got != auditBefore {
+		t.Fatalf("normalized noop UpdateSettings must not append audit_log: before=%d after=%d", auditBefore, got)
+	}
+	rawAfterNoop, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("ReadFile state.json after noop: %v", err)
+	}
+	if string(rawAfterNoop) != string(rawBefore) {
+		t.Fatalf("normalized noop UpdateSettings unexpectedly rewrote state.json")
+	}
+
+	// 实质性变更应正常写盘并记录 1 条 settings.updated 审计事件
+	updated, err := s.UpdateSettings(func(cfg *Settings) error {
+		cfg.MaxConcurrent = 24
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings real change: %v", err)
+	}
+	if updated.MaxConcurrent != 24 {
+		t.Fatalf("expected MaxConcurrent=24, got %d", updated.MaxConcurrent)
+	}
+	if got := len(s.AuditEvents()); got != auditBefore+1 {
+		t.Fatalf("expected audit_log to grow by 1, before=%d after=%d", auditBefore, got)
+	}
+}
+
+func TestUpdateAccountIfChangedAtomicRollbackAndAPIKeySecretPreserved(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir, "admin-pass-123")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	acc, err := s.UpsertAccount(&AccountRecord{
+		ID:           "acc_atomic_1",
+		Email:        "atomic@example.test",
+		Enabled:      true,
+		AccessToken:  "tok-1",
+		RefreshToken: "rt-1",
+		Label:        "initial-label",
+	})
+	if err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	statePath := filepath.Join(dir, "state.json")
+	rawBefore, _ := os.ReadFile(statePath)
+
+	// 1. UpdateAccountIfChanged 返回 changed=false 时不写盘
+	_, changed, err := s.UpdateAccountIfChanged(acc.ID, func(a *AccountRecord) (bool, error) {
+		return false, nil
+	})
+	if err != nil || changed {
+		t.Fatalf("expected changed=false err=nil, got changed=%v err=%v", changed, err)
+	}
+	rawAfterNoop, _ := os.ReadFile(statePath)
+	if string(rawAfterNoop) != string(rawBefore) {
+		t.Fatal("UpdateAccountIfChanged(false) unexpectedly rewrote state.json")
+	}
+
+	// 2. 注入写盘失败：commitLocked 失败后内存状态必须保持旧值不分裂
+	s.SetWriteFailureForTest(func(string, []byte, os.FileMode) error {
+		return errors.New("simulated disk full")
+	})
+	_, changed, err = s.UpdateAccountIfChanged(acc.ID, func(a *AccountRecord) (bool, error) {
+		a.Label = "should-rollback"
+		return true, nil
+	})
+	if err == nil || changed {
+		t.Fatalf("expected write error and changed=false, got changed=%v err=%v", changed, err)
+	}
+	gotAcc, _ := s.GetAccount(acc.ID)
+	if gotAcc.Label != "initial-label" {
+		t.Fatalf("in-memory account mutated despite failed commit: label=%q", gotAcc.Label)
+	}
+
+	// 恢复正常写盘，确认 API Key 创建仍完整保留 Secret（一键复制功能不被破坏）
+	s.SetWriteFailureForTest(nil)
+	rec, plain, err := s.CreateAPIKey("copy-check")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+	if rec.Secret != plain || plain == "" {
+		t.Fatalf("expected APIKeyRecord.Secret to preserve plaintext for copy button, got secret=%q plain=%q", rec.Secret, plain)
+	}
+	keys := s.ListAPIKeys()
+	if len(keys) != 1 || keys[0].Secret != plain {
+		t.Fatalf("ListAPIKeys lost Secret field: %+v", keys)
 	}
 }

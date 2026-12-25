@@ -325,6 +325,51 @@ func (p *AccountPool) TryReserve(model, preferredID string, excludeIDs map[strin
 	return nil
 }
 
+// TryReserveAccount 仅尝试为指定的 accountID 预留槽位，绝不回退到其他账号。
+func (p *AccountPool) TryReserveAccount(model, accountID string) *Reservation {
+	if accountID == "" {
+		return nil
+	}
+	acc, ok := p.store.GetAccount(accountID)
+	if !ok || acc == nil {
+		return nil
+	}
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	minTier := defaultMinTierForModel(model)
+	if p.minTierFn != nil {
+		minTier = p.minTierFn(model)
+	}
+	if !ModelRoutingAllowedForTier(acc, minTier) {
+		return nil
+	}
+	if p.isBusyOrPacedLocked(acc.ID, model, now) {
+		return nil
+	}
+	rt := p.rtLocked(acc.ID)
+	rt.inFlight++
+	rt.requests++
+	rt.lastUsedAt = now
+	return &Reservation{
+		Account: acc,
+		Model:   model,
+		pool:    p,
+		releaseFn: func() {
+			p.mu.Lock()
+			if r, ok := p.runtime[acc.ID]; ok && r.inFlight > 0 {
+				r.inFlight--
+			}
+			cb := p.onCapChange
+			p.mu.Unlock()
+			if cb != nil {
+				cb()
+			}
+		},
+	}
+}
+
 // SetModelPacing 为指定账号和模型设置短时内存节流窗口（用于 DowngradeCode=8 退避）。
 func (p *AccountPool) SetModelPacing(accountID, model string, delay time.Duration) {
 	if delay <= 0 {

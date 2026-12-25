@@ -19,6 +19,8 @@ type jsonRPCRequest struct {
 	Params  json.RawMessage `json:"params,omitempty"`
 }
 
+const maxMCPBodyBytes = 4 * 1024 * 1024
+
 // handleMCP 处理 JSON-RPC 2.0 协议的 MCP 工具调用请求。
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -30,9 +32,20 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "ROBIN_APIKEY_INVALID", "missing or invalid API key")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxMCPBodyBytes+1))
 	if err != nil {
 		writeMCPError(w, nil, -32700, "failed to read body")
+		return
+	}
+	if len(body) > maxMCPBodyBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      nil,
+			"error": map[string]any{
+				"code":    -32600,
+				"message": "request body exceeds 4 MiB limit",
+			},
+		})
 		return
 	}
 	var req jsonRPCRequest
