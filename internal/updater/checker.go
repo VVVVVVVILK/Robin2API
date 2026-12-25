@@ -3,8 +3,10 @@ package updater
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -22,20 +24,35 @@ import (
 const (
 	// DefaultRepo 为 Robin2API 官方 GitHub Release 仓库。
 	DefaultRepo = "VVVVVVVILK/Robin2API"
-	// DefaultAPIBase 为 GitHub REST API 基址。
+	// DefaultAPIBase 为 GitHub REST API 基址（仅在免限流通道不可用时作为兜底）。
 	DefaultAPIBase = "https://api.github.com"
-	// DefaultWebBase 为 GitHub 网页基址（用于免 API 限流的 302 跳转兜底通道）。
+	// DefaultWebBase 为 GitHub 网页基址（免 API 限流的 302 跳转与 releases.atom 主通道）。
 	DefaultWebBase = "https://github.com"
 
 	DefaultCacheTTL       = 6 * time.Hour
 	DefaultManualThrottle = 30 * time.Second
 	DefaultRequestTimeout = 15 * time.Second
 	DefaultSyncWait       = 2 * time.Second
+
+	maxReleaseNotesRunes = 4000
+	maxAtomFeedBytes     = 1 << 20 // 1 MiB
 )
 
 var (
 	semVerExtractRE = regexp.MustCompile(`(\d+)\.(\d+)(?:\.(\d+))?`)
 	prefixedTagRE   = regexp.MustCompile(`(?i)(?:^|[-_/])v(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)$`)
+
+	htmlHeadingOpenRE  = regexp.MustCompile(`(?i)<h[1-6][^>]*>`)
+	htmlHeadingCloseRE = regexp.MustCompile(`(?i)</h[1-6]>`)
+	htmlLIOpenRE       = regexp.MustCompile(`(?i)<li[^>]*>`)
+	htmlLICloseRE      = regexp.MustCompile(`(?i)</li>`)
+	htmlBRRE           = regexp.MustCompile(`(?i)<br\s*/?>`)
+	htmlBlockOpenRE    = regexp.MustCompile(`(?i)<(?:p|pre|blockquote|ul|ol|div|hr)[^>]*>`)
+	htmlBlockCloseRE   = regexp.MustCompile(`(?i)</(?:p|pre|blockquote|ul|ol|div|tr)>`)
+	htmlCodeOpenRE     = regexp.MustCompile(`(?i)<code[^>]*>`)
+	htmlCodeCloseRE    = regexp.MustCompile(`(?i)</code>`)
+	htmlAnyTagRE       = regexp.MustCompile(`<[^>]+>`)
+	multiBlankLinesRE  = regexp.MustCompile(`\n{3,}`)
 )
 
 // Status 描述一次 GitHub Release 更新检查的对外结果。
@@ -66,7 +83,24 @@ type githubReleasePayload struct {
 	Prerelease  bool   `json:"prerelease"`
 }
 
-// Checker 负责静默检查 GitHub 正式公开发布的 Release 并提供内存缓存、302 跳转兜底与手动节流。
+type atomFeed struct {
+	Entries []atomEntry `xml:"entry"`
+}
+
+type atomEntry struct {
+	ID      string     `xml:"id"`
+	Title   string     `xml:"title"`
+	Updated string     `xml:"updated"`
+	Links   []atomLink `xml:"link"`
+	Content string     `xml:"content"`
+}
+
+type atomLink struct {
+	Href string `xml:"href,attr"`
+}
+
+// Checker 负责静默检查 GitHub 正式公开发布的 Release：
+// 主通道使用免 API 限流的网页 302 跳转 + releases.atom 补全更新说明，仅当主通道失败时静默降级至 REST API。
 type Checker struct {
 	currentVersion string
 	repo           string
@@ -257,7 +291,8 @@ func (c *Checker) StatusOrRefresh(ctx context.Context) Status {
 }
 
 // Check 执行更新检查；force=false 时复用 6 小时缓存，force=true 时执行强制刷新并应用 30 秒节流。
-// 主通道（GitHub API）失败时自动降级到免限流的网页 302 跳转通道；双通道均失败时将真实错误写入 LastError 并记录 Warn 日志。
+// 优先走免限流的网页 302 跳转通道（发现新版时通过 releases.atom 补全更新说明），主通道失败时静默降级至 REST API；
+// 双通道均失败时将真实错误写入 LastError 并记录 Warn 日志。
 func (c *Checker) Check(ctx context.Context, force bool) Status {
 	if c == nil {
 		return Status{}
@@ -322,26 +357,234 @@ func (c *Checker) Check(ctx context.Context, force bool) Status {
 }
 
 func (c *Checker) fetchLatestWithFallback(ctx context.Context, cli *http.Client, apiBase, webBase, repo, curVer string, now time.Time) (Status, string) {
-	st, apiErr := c.fetchLatestFromAPI(ctx, cli, apiBase, repo, curVer, now)
-	if apiErr == "" {
+	// 1. 主通道：免 GitHub API 限流的 releases/latest 302 跳转通道
+	st, rawTag, webErr := c.fetchLatestFromRedirect(ctx, cli, webBase, repo, curVer, now)
+	if webErr == "" {
+		// 仅当确实存在新版本时，才按需静默补拉更新说明（已是最新版时零额外请求）
+		if st.HasUpdate && ctx.Err() == nil {
+			c.enrichReleaseNotes(ctx, cli, apiBase, webBase, repo, rawTag, curVer, &st)
+		}
 		return st, ""
 	}
-	if c.logger != nil {
-		c.logger.Warn("Update", "GitHub API 更新检查失败（%s），自动降级至网页 302 跳转通道", apiErr)
-	}
 
-	// 降级到免 GitHub API 匿名限流的 releases/latest 302 跳转通道（仅当上游 context 未结束时尝试）。
+	// 2. 备用通道：仅当 302 通道本身失败且上游 context 未结束时，静默降级至 REST API
 	if ctx.Err() != nil {
-		return Status{}, apiErr
+		return Status{}, webErr
 	}
-	st2, webErr := c.fetchLatestFromRedirect(ctx, cli, webBase, repo, curVer, now)
-	if webErr == "" {
+	st2, apiErr := c.fetchLatestFromAPI(ctx, cli, apiBase, repo, curVer, now)
+	if apiErr == "" {
 		return st2, ""
 	}
-	if webErr == apiErr {
-		return Status{}, apiErr
+	if apiErr == webErr {
+		return Status{}, webErr
 	}
-	return Status{}, fmt.Sprintf("%s；备用通道：%s", apiErr, webErr)
+	return Status{}, fmt.Sprintf("%s；备用通道：%s", webErr, apiErr)
+}
+
+// enrichReleaseNotes 在 302 通道确认存在新版本后静默补全 ReleaseNotes / ReleaseName / PublishedAt：
+// 首选免限流的 releases.atom，其次静默尝试 REST API releases/tags/<tag>，失败均不影响已获取的新版本号与下载链接。
+func (c *Checker) enrichReleaseNotes(ctx context.Context, cli *http.Client, apiBase, webBase, repo, tag, curVer string, st *Status) {
+	if st == nil || strings.TrimSpace(tag) == "" {
+		return
+	}
+	if title, published, notes, ok := c.fetchReleaseFromAtom(ctx, cli, webBase, repo, tag, curVer); ok {
+		if title != "" {
+			st.ReleaseName = title
+		}
+		if published != "" {
+			st.PublishedAt = published
+		}
+		if notes != "" {
+			st.ReleaseNotes = notes
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	// Atom 失败或无正文时，静默尝试一次 REST API 按 tag 查询（遇 403 等错误静默忽略，不打 WARN）
+	if title, published, notes, htmlURL, ok := c.fetchReleaseByTagFromAPI(ctx, cli, apiBase, repo, tag, curVer); ok {
+		if title != "" {
+			st.ReleaseName = title
+		}
+		if published != "" {
+			st.PublishedAt = published
+		}
+		if notes != "" {
+			st.ReleaseNotes = notes
+		}
+		if htmlURL != "" {
+			st.ReleaseURL = htmlURL
+		}
+	}
+}
+
+func (c *Checker) fetchReleaseFromAtom(ctx context.Context, cli *http.Client, webBase, repo, tag, curVer string) (title, published, notes string, ok bool) {
+	if strings.TrimSpace(webBase) == "" {
+		webBase = DefaultWebBase
+	}
+	endpoint := strings.TrimRight(webBase, "/") + "/" + repo + "/releases.atom"
+	reqCtx, cancel := context.WithTimeout(ctx, DefaultRequestTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", "", false
+	}
+	req.Header.Set("Accept", "application/atom+xml,application/xml,text/xml")
+	req.Header.Set("User-Agent", "Robin2API/"+strings.TrimPrefix(curVer, "v"))
+
+	atomCli := *cli
+	if atomCli.Timeout > 0 && atomCli.Timeout < DefaultRequestTimeout {
+		atomCli.Timeout = DefaultRequestTimeout
+	}
+
+	resp, err := atomCli.Do(req)
+	if err != nil {
+		return "", "", "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return "", "", "", false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAtomFeedBytes))
+	if err != nil {
+		return "", "", "", false
+	}
+
+	var feed atomFeed
+	if err := xml.Unmarshal(raw, &feed); err != nil {
+		return "", "", "", false
+	}
+	wantTag := strings.TrimSpace(tag)
+	wantVer := formatVersionTag(wantTag)
+	for _, entry := range feed.Entries {
+		if !atomEntryMatchesTag(entry, wantTag, wantVer) {
+			continue
+		}
+		return strings.TrimSpace(entry.Title),
+			strings.TrimSpace(entry.Updated),
+			cleanAtomHTML(entry.Content),
+			true
+	}
+	return "", "", "", false
+}
+
+func atomEntryMatchesTag(entry atomEntry, wantTag, wantVer string) bool {
+	for _, lnk := range entry.Links {
+		if t, ok := extractTagFromRedirectLocation(lnk.Href); ok {
+			if strings.EqualFold(t, wantTag) || formatVersionTag(t) == wantVer {
+				return true
+			}
+		}
+	}
+	if id := strings.TrimSpace(entry.ID); id != "" {
+		if idx := strings.LastIndexByte(id, '/'); idx >= 0 && idx+1 < len(id) {
+			idTag := strings.TrimSpace(id[idx+1:])
+			if strings.EqualFold(idTag, wantTag) || formatVersionTag(idTag) == wantVer {
+				return true
+			}
+		}
+	}
+	if t := strings.TrimSpace(entry.Title); t != "" {
+		if strings.EqualFold(t, wantTag) || formatVersionTag(t) == wantVer {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanAtomHTML 将 GitHub releases.atom 中的 HTML 正文清洗为整洁可读的纯文本：
+// 保留标题/段落换行与 "• " 列表项、反引号包裹行内 code、解码 HTML 实体、折叠多余空行并限制上限 4000 runes。
+func cleanAtomHTML(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+
+	s = htmlHeadingOpenRE.ReplaceAllString(s, "\n\n")
+	s = htmlHeadingCloseRE.ReplaceAllString(s, "\n")
+	s = htmlLIOpenRE.ReplaceAllString(s, "\n• ")
+	s = htmlLICloseRE.ReplaceAllString(s, "\n")
+	s = htmlBRRE.ReplaceAllString(s, "\n")
+	s = htmlCodeOpenRE.ReplaceAllString(s, "`")
+	s = htmlCodeCloseRE.ReplaceAllString(s, "`")
+	s = htmlBlockOpenRE.ReplaceAllString(s, "\n")
+	s = htmlBlockCloseRE.ReplaceAllString(s, "\n")
+	s = htmlAnyTagRE.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+
+	lines := strings.Split(s, "\n")
+	cleaned := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "•" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "• ") {
+			trimmed = "• " + strings.TrimSpace(strings.TrimPrefix(trimmed, "• "))
+		}
+		cleaned = append(cleaned, trimmed)
+	}
+	s = strings.Join(cleaned, "\n")
+	s = multiBlankLinesRE.ReplaceAllString(s, "\n\n")
+	s = strings.TrimSpace(s)
+	return truncateReleaseNotes(s)
+}
+
+func truncateReleaseNotes(notes string) string {
+	notes = strings.TrimSpace(notes)
+	if runes := []rune(notes); len(runes) > maxReleaseNotesRunes {
+		return string(runes[:maxReleaseNotesRunes]) + "\n..."
+	}
+	return notes
+}
+
+func (c *Checker) fetchReleaseByTagFromAPI(ctx context.Context, cli *http.Client, apiBase, repo, tag, curVer string) (title, published, notes, htmlURL string, ok bool) {
+	if strings.TrimSpace(apiBase) == "" {
+		apiBase = DefaultAPIBase
+	}
+	endpoint := strings.TrimRight(apiBase, "/") + "/repos/" + repo + "/releases/tags/" + url.PathEscape(tag)
+	reqCtx, cancel := context.WithTimeout(ctx, DefaultRequestTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", "", "", false
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "Robin2API/"+strings.TrimPrefix(curVer, "v"))
+
+	apiCli := *cli
+	if apiCli.Timeout > 0 && apiCli.Timeout < DefaultRequestTimeout {
+		apiCli.Timeout = DefaultRequestTimeout
+	}
+
+	resp, err := apiCli.Do(req)
+	if err != nil {
+		return "", "", "", "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return "", "", "", "", false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return "", "", "", "", false
+	}
+	var rel githubReleasePayload
+	if err := json.Unmarshal(raw, &rel); err != nil {
+		return "", "", "", "", false
+	}
+	return strings.TrimSpace(rel.Name),
+		strings.TrimSpace(rel.PublishedAt),
+		truncateReleaseNotes(rel.Body),
+		strings.TrimSpace(rel.HTMLURL),
+		true
 }
 
 func (c *Checker) fetchLatestFromAPI(ctx context.Context, cli *http.Client, apiBase, repo, curVer string, now time.Time) (Status, string) {
@@ -356,7 +599,7 @@ func (c *Checker) fetchLatestFromAPI(ctx context.Context, cli *http.Client, apiB
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "Robin2API/"+strings.TrimPrefix(curVer, "v"))
 
-	// 主通道保持正常跟随 301/302 重定向，不修改共享 cli 的 CheckRedirect。
+	// REST API 通道保持正常跟随 301/302 重定向，不修改共享 cli 的 CheckRedirect。
 	apiCli := *cli
 	if apiCli.Timeout > 0 && apiCli.Timeout < DefaultRequestTimeout {
 		apiCli.Timeout = DefaultRequestTimeout
@@ -403,10 +646,6 @@ func (c *Checker) fetchLatestFromAPI(ctx context.Context, cli *http.Client, apiB
 	if relURL == "" {
 		relURL = fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, tag)
 	}
-	notes := strings.TrimSpace(rel.Body)
-	if runes := []rune(notes); len(runes) > 4000 {
-		notes = string(runes[:4000]) + "\n..."
-	}
 
 	return Status{
 		CurrentVersion: curVer,
@@ -414,7 +653,7 @@ func (c *Checker) fetchLatestFromAPI(ctx context.Context, cli *http.Client, apiB
 		HasUpdate:      hasUpdate,
 		ReleaseName:    strings.TrimSpace(rel.Name),
 		ReleaseURL:     relURL,
-		ReleaseNotes:   notes,
+		ReleaseNotes:   truncateReleaseNotes(rel.Body),
 		PublishedAt:    strings.TrimSpace(rel.PublishedAt),
 		CheckedAt:      now,
 		Repo:           repo,
@@ -424,7 +663,7 @@ func (c *Checker) fetchLatestFromAPI(ctx context.Context, cli *http.Client, apiB
 	}, ""
 }
 
-func (c *Checker) fetchLatestFromRedirect(ctx context.Context, cli *http.Client, webBase, repo, curVer string, now time.Time) (Status, string) {
+func (c *Checker) fetchLatestFromRedirect(ctx context.Context, cli *http.Client, webBase, repo, curVer string, now time.Time) (Status, string, string) {
 	if strings.TrimSpace(webBase) == "" {
 		webBase = DefaultWebBase
 	}
@@ -434,12 +673,12 @@ func (c *Checker) fetchLatestFromRedirect(ctx context.Context, cli *http.Client,
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return Status{}, "构造备用请求失败: " + err.Error()
+		return Status{}, "", "构造请求失败: " + err.Error()
 	}
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
 	req.Header.Set("User-Agent", "Robin2API/"+strings.TrimPrefix(curVer, "v"))
 
-	// 仅对网页跳转兜底请求禁用自动重定向，直接读取 Location 头提取最新 Release Tag。
+	// 仅对网页跳转请求禁用自动重定向，直接读取 Location 头提取最新 Release Tag。
 	noRedirectCli := *cli
 	if noRedirectCli.Timeout > 0 && noRedirectCli.Timeout < DefaultRequestTimeout {
 		noRedirectCli.Timeout = DefaultRequestTimeout
@@ -450,18 +689,18 @@ func (c *Checker) fetchLatestFromRedirect(ctx context.Context, cli *http.Client,
 
 	resp, err := noRedirectCli.Do(req)
 	if err != nil {
-		return Status{}, describeRequestError(err)
+		return Status{}, "", describeRequestError(err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
-		return Status{}, describeHTTPStatus(resp.StatusCode, false)
+		return Status{}, "", describeHTTPStatus(resp.StatusCode, false)
 	}
 	loc := strings.TrimSpace(resp.Header.Get("Location"))
 	tag, ok := extractTagFromRedirectLocation(loc)
 	if !ok {
-		return Status{}, "跳转地址未包含有效 Release 标签"
+		return Status{}, "", "跳转地址未包含有效 Release 标签"
 	}
 
 	latestVer := formatVersionTag(tag)
@@ -483,7 +722,7 @@ func (c *Checker) fetchLatestFromRedirect(ctx context.Context, cli *http.Client,
 		RepoURL:        "https://github.com/" + repo,
 		Enabled:        true,
 		Source:         "github_redirect",
-	}, ""
+	}, tag, ""
 }
 
 func extractTagFromRedirectLocation(loc string) (string, bool) {
