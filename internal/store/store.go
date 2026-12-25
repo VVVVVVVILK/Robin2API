@@ -98,6 +98,10 @@ type Settings struct {
 	DisabledModels          []string          `json:"disabled_models,omitempty"`
 	ModelAliases            map[string]string `json:"model_aliases,omitempty"`
 	ModelEfforts            map[string]string `json:"model_efforts,omitempty"`
+	TunnelEnabled           bool              `json:"tunnel_enabled"`
+	TunnelMode              string            `json:"tunnel_mode,omitempty"`
+	TunnelToken             string            `json:"tunnel_token,omitempty"`
+	TunnelAllowAdmin        bool              `json:"tunnel_allow_admin,omitempty"`
 }
 
 // QuotaEvent records a recent quota/tier probe change or anomaly for the Overview panel.
@@ -146,6 +150,10 @@ func DefaultSettings() Settings {
 		PrefixCacheEnabled:      false,
 		NativeYoutubeEnabled:    false,
 		OutboundProxy:           "",
+		TunnelEnabled:           false,
+		TunnelMode:              "quick",
+		TunnelToken:             "",
+		TunnelAllowAdmin:        false,
 	}
 }
 
@@ -340,6 +348,12 @@ func normalizeSettings(cfg *Settings) {
 	if cfg.DowngradeBackoffRetries < 0 || cfg.DowngradeBackoffRetries > 2 {
 		cfg.DowngradeBackoffRetries = 0
 	}
+	if strings.EqualFold(strings.TrimSpace(cfg.TunnelMode), "named") {
+		cfg.TunnelMode = "named"
+	} else {
+		cfg.TunnelMode = "quick"
+	}
+	cfg.TunnelToken = strings.TrimSpace(cfg.TunnelToken)
 	if len(cfg.ModelEfforts) > 0 {
 		clean := make(map[string]string, len(cfg.ModelEfforts))
 		for k, v := range cfg.ModelEfforts {
@@ -465,7 +479,11 @@ func settingsEqual(a, b Settings) bool {
 		a.LogLevel == b.LogLevel &&
 		stringSliceEqual(a.DisabledModels, b.DisabledModels) &&
 		stringMapEqual(a.ModelAliases, b.ModelAliases) &&
-		stringMapEqual(a.ModelEfforts, b.ModelEfforts)
+		stringMapEqual(a.ModelEfforts, b.ModelEfforts) &&
+		a.TunnelEnabled == b.TunnelEnabled &&
+		a.TunnelMode == b.TunnelMode &&
+		a.TunnelToken == b.TunnelToken &&
+		a.TunnelAllowAdmin == b.TunnelAllowAdmin
 }
 
 // UpdateSettings validates, applies, and persists updated gateway settings.

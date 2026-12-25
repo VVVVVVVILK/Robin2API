@@ -2357,3 +2357,111 @@ button:active:not(:disabled) {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ============================================================
+ * Built-in Cloudflare Tunnel Card (Overview + Settings)
+ * ============================================================ */
+.ov-tunnel-card {
+  margin-bottom: 14px;
+}
+.ov-tunnel-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ov-tunnel-url-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.ov-tunnel-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tunnel-settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.tunnel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.tunnel-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.tunnel-title-row h3 {
+  margin: 0;
+}
+.tunnel-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tunnel-url-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 2px solid var(--border);
+  background: var(--bg);
+}
+.tunnel-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tunnel-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+  gap: 12px;
+  align-items: start;
+}
+.tunnel-form-grid .field-light {
+  margin-bottom: 0;
+}
+.tunnel-footer-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.tunnel-sec-note {
+  margin-top: 0;
+}
+@media (max-width: 768px) {
+  .tunnel-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ov-tunnel-url-row,
+  .tunnel-url-box {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ov-tunnel-btns,
+  .tunnel-copy-row,
+  .tunnel-head-actions {
+    width: 100%;
+  }
+  .tunnel-head-actions button {
+    flex: 1 1 auto;
+  }
+}

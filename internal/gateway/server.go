@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vilk/robin2api/internal/cftunnel"
 	"github.com/vilk/robin2api/internal/engine"
 	"github.com/vilk/robin2api/internal/logging"
 	"github.com/vilk/robin2api/internal/store"
@@ -19,7 +21,7 @@ import (
 )
 
 // Version 为 Robin2API 当前发布版本号。
-const Version = "1.3.0"
+const Version = "1.4.0"
 
 // BuildCommit 与 BuildTime 可通过 -ldflags -X 注入，便于版本溯源。
 var (
@@ -34,6 +36,7 @@ type Server struct {
 	Logger            *logging.Logger
 	Updater           *updater.Checker
 	Usage             *usage.Tracker
+	Tunnel            *cftunnel.Manager
 	StartedAt         time.Time
 	UserInfoURL       string // optional override for tests
 	ProxyTestURL      string // optional override for tests
@@ -77,12 +80,36 @@ func NewServerWithLogger(eng *engine.Engine, logger *logging.Logger) *Server {
 	if eng != nil {
 		eng.DebugLog = logger.Debug
 	}
+	var localOrigin string
+	var tunnelMgr *cftunnel.Manager
+	if eng != nil && eng.Store != nil {
+		scfg := eng.Store.Settings()
+		localOrigin = fmt.Sprintf("http://%s:%d", scfg.Host, scfg.Port)
+		tunnelMgr = cftunnel.NewManager(cftunnel.ManagerOptions{
+			Dialer:      eng.Dialer,
+			Logger:      logger,
+			Version:     Version,
+			LocalOrigin: localOrigin,
+		})
+		tunnelMgr.SyncConfig(cftunnel.Config{
+			Enabled:    scfg.TunnelEnabled,
+			Mode:       scfg.TunnelMode,
+			Token:      scfg.TunnelToken,
+			AllowAdmin: scfg.TunnelAllowAdmin,
+		})
+	} else {
+		tunnelMgr = cftunnel.NewManager(cftunnel.ManagerOptions{
+			Logger:  logger,
+			Version: Version,
+		})
+	}
 	trustProxyEnv := strings.TrimSpace(os.Getenv("ROBIN_TRUST_PROXY_HEADERS"))
 	s := &Server{
 		Engine:            eng,
 		Logger:            logger,
 		Updater:           updater.NewChecker(Version, updater.ResolveRepoFromEnv(), updClient, logger),
 		Usage:             usageTracker,
+		Tunnel:            tunnelMgr,
 		StartedAt:         time.Now(),
 		TrustProxyHeaders: trustProxyEnv == "1" || strings.EqualFold(trustProxyEnv, "true"),
 		sessions:          make(map[string]*adminSession),
@@ -115,7 +142,8 @@ func NewServerWithLogger(eng *engine.Engine, logger *logging.Logger) *Server {
 		})
 	}
 
-	s.handler = securityMiddleware(mux)
+	s.handler = cftunnel.WrapHandler(securityMiddleware(mux), s.Tunnel.AllowAdmin)
+	s.Tunnel.SetHandler(s.handler)
 	return s
 }
 
@@ -148,8 +176,11 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
-// CloseFlows 在服务优雅停机时取消所有进行中的 OAuth 授权会话并清理内存响应历史定时器。
+// CloseFlows 在服务优雅停机时取消所有进行中的 OAuth 授权会话、关闭内置隧道并清理内存响应历史定时器。
 func (s *Server) CloseFlows() {
+	if s.Tunnel != nil {
+		s.Tunnel.Shutdown()
+	}
 	s.responses.close()
 	s.flowMu.Lock()
 	flows := make([]*managedOAuthFlow, 0, len(s.flows))

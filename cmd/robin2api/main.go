@@ -303,6 +303,7 @@ func runServe(args []string) error {
 		eng.Catalog.StartBackgroundSync(bgCtx, 4*time.Second)
 	}
 	srv.StartUpgradeReprobeIfNeeded(bgCtx)
+	srv.StartTunnelIfConfigured()
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

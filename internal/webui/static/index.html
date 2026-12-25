@@ -27,7 +27,7 @@
         <button class="nav-update-pill" id="navUpdateBadge" data-i18n="nav_update_badge" type="button" hidden>发现新版</button>
         <button class="lang-switch" id="btnLangSwitch" type="button" title="切换界面语言为英文 (Switch to English)" aria-label="切换界面语言为英文 (Switch to English)">中文 / EN</button>
         <button class="theme-switch" id="btnThemeSwitch" type="button" title="当前主题：暖纸浅色（点击切换）" aria-label="切换界面主题">☀</button>
-        <span class="nav-pill" id="navVersion">v1.3.0</span>
+        <span class="nav-pill" id="navVersion">v1.4.0</span>
         <button class="nav-logout" id="btnLogout" data-i18n="nav_logout" type="button" hidden>退出</button>
       </div>
     </nav>
@@ -199,6 +199,26 @@
             <div class="quota-event-list" id="quotaEventList"></div>
           </article>
         </div>
+
+        <!-- 底部通栏卡片: 公网穿透实时地址（仅隧道运行时展示） -->
+        <section class="ov-endpoints-card ov-tunnel-card" id="ovTunnelCard" hidden>
+          <div class="panel-head-row ov-ep-head">
+            <div class="ov-tunnel-title-group">
+              <h3 data-i18n="tun_ov_title">公网穿透已开启</h3>
+              <span class="pill tier-pro" id="ovTunnelStatePill">已连通</span>
+              <span class="pill" id="ovTunnelModePill">临时域名</span>
+            </div>
+            <button class="btn-mini-outline" id="btnOvTunnelManage" data-i18n="tun_ov_manage" type="button">穿透设置</button>
+          </div>
+          <div class="ov-tunnel-url-row">
+            <code class="ep-url" id="ovTunnelUrl">-</code>
+            <div class="ov-tunnel-btns">
+              <button class="btn-mini-accent" id="btnOvCopyTunUrl" data-i18n="tun_copy_url" type="button">复制公网地址</button>
+              <button class="btn-mini-outline" id="btnOvCopyTunV1" data-i18n="tun_copy_v1" type="button">复制 OpenAI (/v1)</button>
+            </div>
+          </div>
+          <div class="key-meta" id="ovTunnelMeta"></div>
+        </section>
 
         <!-- 底部通栏卡片: 接口地址一览（两列紧凑网格） -->
         <section class="ov-endpoints-card">
@@ -526,11 +546,70 @@
         </div>
         <p class="save-toast" id="settingsToast" hidden></p>
 
+        <div class="panel-surface pw-card tunnel-settings-card" id="tunnelSettingsCard">
+          <div class="tunnel-head">
+            <div>
+              <div class="tunnel-title-row">
+                <h3 data-i18n="tun_title">公网穿透（Cloudflare Tunnel）</h3>
+                <span class="pill" id="tunStatePill" data-i18n="tun_state_stopped">未开启</span>
+              </div>
+              <p class="key-meta" data-i18n="tun_sub">纯 Go 内置零依赖穿透，支持免账号临时域名一键开启或粘贴自备域名 Named Tunnel Token（电脑 / 服务器 / Android 通用）。</p>
+            </div>
+            <div class="tunnel-head-actions">
+              <button class="btn-accent" id="btnTunnelStart" data-i18n="tun_btn_start" type="button">开启公网穿透 ↗</button>
+              <button class="btn-badge" id="btnTunnelStop" data-i18n="tun_btn_stop" type="button" hidden>停止穿透</button>
+              <button class="btn-outline" id="btnTunnelRegen" data-i18n="tun_btn_regen" type="button" hidden>换一个临时域名 ↻</button>
+            </div>
+          </div>
+
+          <div class="tunnel-url-box" id="tunUrlBox" hidden>
+            <code class="ep-url" id="tunPublicUrl">-</code>
+            <div class="tunnel-copy-row">
+              <button class="btn-mini-accent" id="btnTunCopyUrl" data-i18n="tun_copy_url" type="button">复制公网地址</button>
+              <button class="btn-mini-outline" id="btnTunCopyV1" data-i18n="tun_copy_v1" type="button">复制 OpenAI (/v1)</button>
+              <button class="btn-mini-outline" id="btnTunCopyAnth" data-i18n="tun_copy_anthropic" type="button">复制 Anthropic</button>
+            </div>
+          </div>
+
+          <div class="stat-note" id="tunStatusMeta"></div>
+
+          <div class="tunnel-form-grid">
+            <div class="field-light">
+              <label for="setTunnelMode" data-i18n="tun_mode_label">穿透模式</label>
+              <select id="setTunnelMode">
+                <option value="quick" data-i18n="tun_mode_quick">临时域名 (Quick Tunnel)</option>
+                <option value="named" data-i18n="tun_mode_named">自备域名 (Named Tunnel)</option>
+              </select>
+            </div>
+
+            <div class="field-light" id="tunTokenField" hidden>
+              <label for="setTunnelToken" data-i18n="tun_token_label">Named Tunnel 令牌（Token）</label>
+              <div class="inline-edit">
+                <input id="setTunnelToken" type="password" autocomplete="off" placeholder="粘贴 eyJ... Base64 令牌或完整 cloudflared service install 命令" data-i18n-placeholder="tun_token_ph">
+                <button class="btn-mini-outline" id="btnTunnelClearToken" data-i18n="tun_btn_clear_tok" type="button">清除令牌</button>
+              </div>
+              <span class="key-meta" id="tunTokenHint" data-i18n="tun_token_none">尚未保存令牌</span>
+            </div>
+          </div>
+
+          <div class="tunnel-footer-controls">
+            <label class="toggle-row">
+              <input id="setTunnelAllowAdmin" type="checkbox">
+              <span data-i18n="tun_allow_admin_label">允许通过公网隧道访问管理台（默认关闭，仅高级用户按需开启）</span>
+            </label>
+            <button class="btn-outline" id="btnTunnelSaveConfig" data-i18n="tun_btn_save_cfg" type="button">保存穿透配置</button>
+          </div>
+
+          <div class="set-warning-box tunnel-sec-note" data-i18n="tun_sec_note">
+            安全边界：开启公网穿透前需先在「API 密钥」页签发至少 1 把有效密钥；默认仅放行 /v1/*、/mcp 与 /healthz，管理台页面与接口一律返回 403。
+          </div>
+        </div>
+
         <div class="panel-surface pw-card update-settings-card">
           <div class="update-settings-head">
             <div>
               <h3 data-i18n="set_upd_title">软件版本与更新检查</h3>
-              <p class="key-meta"><span data-i18n="set_upd_cur">当前版本：</span><strong id="setCurrentVersion">v1.3.0</strong> · <span id="updateCheckMeta" data-i18n="set_upd_not_checked">尚未检查更新</span></p>
+              <p class="key-meta"><span data-i18n="set_upd_cur">当前版本：</span><strong id="setCurrentVersion">v1.4.0</strong> · <span id="updateCheckMeta" data-i18n="set_upd_not_checked">尚未检查更新</span></p>
             </div>
             <div class="update-settings-actions">
               <button class="btn-outline" id="btnCheckUpdate" data-i18n="set_upd_btn_check" type="button">检查更新 ↻</button>
@@ -677,9 +756,9 @@
       <div class="ticket-icon">✦</div>
       <h2 id="updateModalTitle" data-i18n="upd_dlg_title">发现新版本</h2>
       <div class="update-ver-row">
-        <span class="pill" id="updateCurVer">v1.3.0</span>
+        <span class="pill" id="updateCurVer">v1.4.0</span>
         <span class="update-arrow">→</span>
-        <span class="pill tier-pro" id="updateLatestVer">v1.3.0</span>
+        <span class="pill tier-pro" id="updateLatestVer">v1.4.0</span>
       </div>
       <p class="update-meta" id="updateReleaseMeta"></p>
       <pre class="update-notes" id="updateReleaseNotes" data-i18n="upd_dlg_notes_empty">暂无更新说明。</pre>

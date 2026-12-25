@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/vilk/robin2api/internal/cache"
+	"github.com/vilk/robin2api/internal/cftunnel"
 	"github.com/vilk/robin2api/internal/engine"
 	"github.com/vilk/robin2api/internal/oauth"
 	"github.com/vilk/robin2api/internal/proxy"
@@ -79,6 +80,11 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/admin/usage", s.requireAdmin(s.handleAdminUsage))
 	mux.HandleFunc("/api/admin/usage/clear", s.requireAdmin(s.handleAdminUsageClear))
 	mux.HandleFunc("/api/admin/models/sync", s.requireAdmin(s.handleAdminModelsSync))
+	mux.HandleFunc("/api/admin/tunnel", s.requireAdmin(s.handleAdminTunnelStatus))
+	mux.HandleFunc("/api/admin/tunnel/start", s.requireAdmin(s.handleAdminTunnelStart))
+	mux.HandleFunc("/api/admin/tunnel/stop", s.requireAdmin(s.handleAdminTunnelStop))
+	mux.HandleFunc("/api/admin/tunnel/regenerate", s.requireAdmin(s.handleAdminTunnelRegenerate))
+	mux.HandleFunc("/api/admin/tunnel/config", s.requireAdmin(s.handleAdminTunnelConfig))
 }
 
 func (s *Server) getSession(r *http.Request) (*adminSession, bool) {
@@ -439,7 +445,8 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"effective_proxy":  s.Engine.Dialer.ActiveProxySummary(),
 		"today_requests":   todayReqs,
 		"total_requests":   totalReqs,
-		"settings":         cfg,
+		"settings":         sanitizedSettings(cfg),
+		"tunnel":           s.tunnelStatus(),
 		"accounts":         pubAccs,
 		"api_keys":         s.Engine.Store.ListAPIKeys(),
 		"queue":            s.Engine.Queue.Snapshot(),
@@ -691,7 +698,7 @@ func (s *Server) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, s.Engine.Store.Settings())
+		writeJSON(w, http.StatusOK, sanitizedSettings(s.Engine.Store.Settings()))
 		return
 	}
 	if r.Method != http.MethodPatch && r.Method != http.MethodPost {
@@ -782,7 +789,7 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 	s.Engine.Queue.Pump()
 	s.logInfo("Settings", "系统配置已更新 (prefix_cache=%v, queue_wait=%dms, backoff=%d, log_level=%s)",
 		updated.PrefixCacheEnabled, updated.QueueWaitMs, updated.DowngradeBackoffRetries, updated.LogLevel)
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, sanitizedSettings(updated))
 }
 
 func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
@@ -1465,4 +1472,248 @@ func (s *Server) handleAdminAccountByID(w http.ResponseWriter, r *http.Request) 
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "ROBIN_ROUTE_MISSING"}})
 	}
+}
+
+func sanitizedSettings(cfg store.Settings) store.Settings {
+	cfg.TunnelToken = ""
+	return cfg
+}
+
+func (s *Server) hasActiveAPIKey() bool {
+	if s.Engine == nil || s.Engine.Store == nil {
+		return false
+	}
+	for _, k := range s.Engine.Store.ListAPIKeys() {
+		if !k.Revoked {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) tunnelStatus() cftunnel.Status {
+	if s.Tunnel == nil {
+		return cftunnel.Status{State: "stopped", Mode: cftunnel.ModeQuick}
+	}
+	return s.Tunnel.Status()
+}
+
+// StartTunnelIfConfigured 在服务启动后按持久化配置自动拉起内置 Cloudflare Tunnel。
+func (s *Server) StartTunnelIfConfigured() {
+	if s.Tunnel == nil || s.Engine == nil || s.Engine.Store == nil {
+		return
+	}
+	cfg := s.Engine.Store.Settings()
+	tcfg := cftunnel.Config{
+		Enabled:    cfg.TunnelEnabled,
+		Mode:       cfg.TunnelMode,
+		Token:      cfg.TunnelToken,
+		AllowAdmin: cfg.TunnelAllowAdmin,
+	}
+	s.Tunnel.SyncConfig(tcfg)
+	if !cfg.TunnelEnabled {
+		return
+	}
+	if !s.hasActiveAPIKey() {
+		s.logWarn("Tunnel", "已跳过自动开启公网穿透：尚未创建任何未吊销的 API 密钥，请先签发密钥后再手动开启")
+		return
+	}
+	if err := s.Tunnel.Start(tcfg); err != nil {
+		s.logWarn("Tunnel", "自动启动 Cloudflare Tunnel 失败: %v", err)
+	}
+}
+
+func (s *Server) handleAdminTunnelStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.tunnelStatus())
+}
+
+func (s *Server) handleAdminTunnelConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPatch && r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	var body struct {
+		Mode       *string `json:"mode"`
+		Token      *string `json:"token"`
+		ClearToken bool    `json:"clear_token"`
+		AllowAdmin *bool   `json:"allow_admin"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_PAYLOAD_NOT_JSON"}})
+		return
+	}
+	if body.Token != nil {
+		trimmed := strings.TrimSpace(*body.Token)
+		if trimmed != "" {
+			if _, err := cftunnel.ParseToken(trimmed); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"error": map[string]any{
+						"code":    "ROBIN_TUNNEL_TOKEN_INVALID",
+						"message": "Cloudflare Tunnel Token 格式无效，请粘贴完整的 eyJ... Base64 令牌或 cloudflared service install 命令",
+					},
+				})
+				return
+			}
+		}
+	}
+	updated, err := s.Engine.Store.UpdateSettings(func(cfg *store.Settings) error {
+		if body.Mode != nil {
+			cfg.TunnelMode = cftunnel.NormalizeMode(*body.Mode)
+		}
+		if body.ClearToken {
+			cfg.TunnelToken = ""
+		} else if body.Token != nil && strings.TrimSpace(*body.Token) != "" {
+			cfg.TunnelToken = cftunnel.ExtractToken(*body.Token)
+		}
+		if body.AllowAdmin != nil {
+			cfg.TunnelAllowAdmin = *body.AllowAdmin
+		}
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_CONFIG_SAVE_FAIL", "message": err.Error()}})
+		return
+	}
+	if s.Tunnel != nil {
+		s.Tunnel.SyncConfig(cftunnel.Config{
+			Enabled:    updated.TunnelEnabled,
+			Mode:       updated.TunnelMode,
+			Token:      updated.TunnelToken,
+			AllowAdmin: updated.TunnelAllowAdmin,
+		})
+	}
+	s.logInfo("Tunnel", "已保存公网穿透配置 (mode=%s, allow_admin=%v, token=%s)",
+		updated.TunnelMode, updated.TunnelAllowAdmin, cftunnel.RedactToken(updated.TunnelToken))
+	writeJSON(w, http.StatusOK, s.tunnelStatus())
+}
+
+func (s *Server) handleAdminTunnelStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	if !s.hasActiveAPIKey() {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": map[string]any{
+				"code":    "ROBIN_TUNNEL_API_KEY_REQUIRED",
+				"message": "开启公网穿透前，请先在「API 密钥」页面创建至少 1 把未停用的密钥（API Key）",
+			},
+		})
+		return
+	}
+	var body struct {
+		Mode       *string `json:"mode"`
+		Token      *string `json:"token"`
+		AllowAdmin *bool   `json:"allow_admin"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&body)
+	}
+
+	cur := s.Engine.Store.Settings()
+	mode := cur.TunnelMode
+	if body.Mode != nil {
+		mode = cftunnel.NormalizeMode(*body.Mode)
+	}
+	token := cur.TunnelToken
+	if body.Token != nil && strings.TrimSpace(*body.Token) != "" {
+		token = cftunnel.ExtractToken(*body.Token)
+	}
+	allowAdmin := cur.TunnelAllowAdmin
+	if body.AllowAdmin != nil {
+		allowAdmin = *body.AllowAdmin
+	}
+
+	if mode == cftunnel.ModeNamed {
+		if _, err := cftunnel.ParseToken(token); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": map[string]any{
+					"code":    "ROBIN_TUNNEL_TOKEN_INVALID",
+					"message": "请先输入有效的 Cloudflare Named Tunnel Token（支持粘贴 eyJ... 或 cloudflared service install 命令）",
+				},
+			})
+			return
+		}
+	}
+
+	updated, err := s.Engine.Store.UpdateSettings(func(cfg *store.Settings) error {
+		cfg.TunnelEnabled = true
+		cfg.TunnelMode = mode
+		cfg.TunnelToken = token
+		cfg.TunnelAllowAdmin = allowAdmin
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"code": "ROBIN_CONFIG_SAVE_FAIL", "message": err.Error()}})
+		return
+	}
+
+	if err := s.Tunnel.Start(cftunnel.Config{
+		Enabled:    true,
+		Mode:       updated.TunnelMode,
+		Token:      updated.TunnelToken,
+		AllowAdmin: updated.TunnelAllowAdmin,
+	}); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_TUNNEL_START_FAIL", "message": err.Error()}})
+		return
+	}
+	s.logInfo("Tunnel", "已启动 Cloudflare Tunnel (mode=%s, allow_admin=%v, token=%s)",
+		updated.TunnelMode, updated.TunnelAllowAdmin, cftunnel.RedactToken(updated.TunnelToken))
+	writeJSON(w, http.StatusOK, s.tunnelStatus())
+}
+
+func (s *Server) handleAdminTunnelStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	if s.Tunnel != nil {
+		s.Tunnel.Stop()
+	}
+	_, _ = s.Engine.Store.UpdateSettings(func(cfg *store.Settings) error {
+		cfg.TunnelEnabled = false
+		return nil
+	})
+	s.logInfo("Tunnel", "已停止 Cloudflare Tunnel 公网穿透")
+	writeJSON(w, http.StatusOK, s.tunnelStatus())
+}
+
+func (s *Server) handleAdminTunnelRegenerate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]any{"code": "ROBIN_METHOD_FORBIDDEN"}})
+		return
+	}
+	if !s.hasActiveAPIKey() {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": map[string]any{
+				"code":    "ROBIN_TUNNEL_API_KEY_REQUIRED",
+				"message": "开启公网穿透前，请先在「API 密钥」页面创建至少 1 把未停用的密钥（API Key）",
+			},
+		})
+		return
+	}
+	updated, err := s.Engine.Store.UpdateSettings(func(cfg *store.Settings) error {
+		cfg.TunnelEnabled = true
+		cfg.TunnelMode = cftunnel.ModeQuick
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"code": "ROBIN_CONFIG_SAVE_FAIL", "message": err.Error()}})
+		return
+	}
+	if err := s.Tunnel.Start(cftunnel.Config{
+		Enabled:    true,
+		Mode:       cftunnel.ModeQuick,
+		Token:      updated.TunnelToken,
+		AllowAdmin: updated.TunnelAllowAdmin,
+	}); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "ROBIN_TUNNEL_START_FAIL", "message": err.Error()}})
+		return
+	}
+	s.logInfo("Tunnel", "正在重新生成临时公网域名 (Quick Tunnel)...")
+	writeJSON(w, http.StatusOK, s.tunnelStatus())
 }

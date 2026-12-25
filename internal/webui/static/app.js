@@ -70,6 +70,8 @@
   let csrfToken = '';
   let overview = null;
   let lastUsageReport = null;
+  let lastTunnelStatus = null;
+  let tunnelPollTimer = null;
   let currentTab = 'overview';
   let selectedAccountId = null;
   let activeFlowId = null;
@@ -95,6 +97,9 @@
     }
     if (lastUsageReport) {
       renderUsageBoard(lastUsageReport);
+    }
+    if (lastTunnelStatus) {
+      renderTunnelStatus(lastTunnelStatus);
     }
     if (latestUpdateStatus) {
       renderUpdateStatus(latestUpdateStatus, false);
@@ -249,7 +254,7 @@
   async function checkAuth() {
     try {
       const status = await api('/api/console/auth/status');
-      const verTag = 'v' + (status.version || '1.3.0');
+      const verTag = 'v' + (status.version || '1.4.0');
       $('navVersion').textContent = verTag;
       if ($('setCurrentVersion')) $('setCurrentVersion').textContent = verTag;
       if (status.authenticated) {
@@ -265,6 +270,8 @@
 
   function showAuth(needsSetup) {
     clearInterval(logTimer);
+    clearInterval(tunnelPollTimer);
+    tunnelPollTimer = null;
     $('authView').hidden = false;
     $('authView').style.display = 'grid';
     $('appView').hidden = true;
@@ -381,6 +388,9 @@
     renderModels(overview.models || [], overview.settings || {});
     renderKeys(overview.api_keys || []);
     renderSettings(overview.settings || {});
+    if (overview.tunnel) {
+      renderTunnelStatus(overview.tunnel);
+    }
   }
 
   // 统一计算账号剩余额度百分比（0~100），供「系统概览」和「账号管理」共同使用
@@ -1507,7 +1517,7 @@
       if (hasUpd && $('mobileUpdateText')) {
         $('mobileUpdateText').textContent = tr('mob_upd_ver', {
           latest: st.latest_version,
-          cur: st.current_version || 'v1.3.0',
+          cur: st.current_version || 'v1.4.0',
         });
       }
     }
@@ -1543,8 +1553,8 @@
     $('updateModalTitle').textContent = data.has_update
       ? tr('upd_dlg_title_ver', { ver: data.latest_version })
       : tr('upd_dlg_title_latest');
-    $('updateCurVer').textContent = data.current_version || 'v1.3.0';
-    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.3.0';
+    $('updateCurVer').textContent = data.current_version || 'v1.4.0';
+    $('updateLatestVer').textContent = data.latest_version || data.current_version || 'v1.4.0';
     const pubText = data.published_at ? tr('upd_dlg_pub', { time: formatLocalTime(data.published_at) }) : '';
     const titleText = data.release_name ? `${data.release_name}` : '';
     $('updateReleaseMeta').textContent = [titleText, pubText].filter(Boolean).join(' · ') || (data.repo || '');
@@ -1662,6 +1672,246 @@
       showToast(tr('set_pw_updated'));
     } catch (err) { showToast(tr('set_pw_fail', { msg: err.message })); }
   };
+
+  // Built-in Cloudflare Tunnel UI
+  function tunnelStateLabel(state) {
+    switch (state) {
+      case 'starting': return tr('tun_state_starting');
+      case 'connected': return tr('tun_state_connected');
+      case 'reconnecting': return tr('tun_state_reconnecting');
+      case 'error': return tr('tun_state_error');
+      default: return tr('tun_state_stopped');
+    }
+  }
+
+  function syncTunnelModeVisibility() {
+    const modeSel = $('setTunnelMode');
+    const tokField = $('tunTokenField');
+    if (modeSel && tokField) {
+      tokField.hidden = modeSel.value !== 'named';
+    }
+  }
+
+  function ensureTunnelPolling(st) {
+    const needPoll = Boolean(st && st.running && (st.state === 'starting' || st.state === 'reconnecting'));
+    if (needPoll && !tunnelPollTimer) {
+      tunnelPollTimer = setInterval(async () => {
+        try {
+          const fresh = await api('/api/admin/tunnel');
+          renderTunnelStatus(fresh);
+        } catch {
+          clearInterval(tunnelPollTimer);
+          tunnelPollTimer = null;
+        }
+      }, 2500);
+    } else if (!needPoll && tunnelPollTimer) {
+      clearInterval(tunnelPollTimer);
+      tunnelPollTimer = null;
+    }
+  }
+
+  function renderTunnelStatus(st) {
+    if (!st) return;
+    lastTunnelStatus = st;
+    ensureTunnelPolling(st);
+
+    const running = Boolean(st.running);
+    const mode = st.mode === 'named' ? 'named' : 'quick';
+    const pubUrl = st.public_url || '';
+    const stateText = tunnelStateLabel(st.state);
+    const stateClass = st.state === 'connected' ? 'pill tier-pro' : (st.state === 'error' || st.state === 'reconnecting' ? 'pill tier-badge' : 'pill');
+
+    // Settings card
+    const pill = $('tunStatePill');
+    if (pill) {
+      pill.className = stateClass;
+      pill.textContent = st.edge_location && st.state === 'connected' ? `${stateText} · ${st.edge_location}` : stateText;
+    }
+    if ($('btnTunnelStart')) $('btnTunnelStart').hidden = running;
+    if ($('btnTunnelStop')) $('btnTunnelStop').hidden = !running;
+    if ($('btnTunnelRegen')) $('btnTunnelRegen').hidden = !(running && mode === 'quick');
+
+    const urlBox = $('tunUrlBox');
+    if (urlBox) {
+      urlBox.hidden = !pubUrl;
+      if (pubUrl && $('tunPublicUrl')) {
+        $('tunPublicUrl').textContent = pubUrl;
+        $('tunPublicUrl').title = pubUrl;
+      }
+    }
+
+    const modeSel = $('setTunnelMode');
+    if (modeSel && document.activeElement !== modeSel) {
+      modeSel.value = mode;
+    }
+    syncTunnelModeVisibility();
+
+    const allowEl = $('setTunnelAllowAdmin');
+    if (allowEl && document.activeElement !== allowEl) {
+      allowEl.checked = Boolean(st.allow_admin);
+    }
+
+    const tokHint = $('tunTokenHint');
+    if (tokHint) {
+      tokHint.textContent = st.has_token
+        ? tr('tun_token_saved', { masked: st.token_masked || '***' })
+        : tr('tun_token_none');
+    }
+
+    const metaLines = [];
+    if (st.state === 'connected') {
+      metaLines.push(tr('tun_meta_connected', { colo: st.edge_location || '-', time: st.connected_at || '-' }));
+      if (mode === 'named' && !pubUrl) {
+        metaLines.push(tr('tun_meta_named_hint'));
+      }
+    } else if (st.state === 'starting') {
+      metaLines.push(tr('tun_meta_waiting'));
+    }
+    if (st.last_error) {
+      metaLines.push(tr('tun_meta_err', { err: st.last_error }));
+    }
+    if ($('tunStatusMeta')) {
+      $('tunStatusMeta').textContent = metaLines.join(' · ');
+    }
+
+    // Overview card (shown only while tunnel is running)
+    const ovCard = $('ovTunnelCard');
+    if (ovCard) {
+      ovCard.hidden = !running;
+      if (running) {
+        if ($('ovTunnelStatePill')) {
+          $('ovTunnelStatePill').className = stateClass;
+          $('ovTunnelStatePill').textContent = st.edge_location && st.state === 'connected' ? `${stateText} · ${st.edge_location}` : stateText;
+        }
+        if ($('ovTunnelModePill')) {
+          $('ovTunnelModePill').textContent = mode === 'named' ? tr('tun_mode_named_short') : tr('tun_mode_quick_short');
+        }
+        if ($('ovTunnelUrl')) {
+          $('ovTunnelUrl').textContent = pubUrl || tr('tun_meta_waiting');
+        }
+        if ($('btnOvCopyTunUrl')) $('btnOvCopyTunUrl').disabled = !pubUrl;
+        if ($('btnOvCopyTunV1')) $('btnOvCopyTunV1').disabled = !pubUrl;
+        if ($('ovTunnelMeta')) $('ovTunnelMeta').textContent = metaLines.join(' · ');
+      }
+    }
+  }
+
+  if ($('setTunnelMode')) $('setTunnelMode').onchange = syncTunnelModeVisibility;
+  if ($('btnOvTunnelManage')) $('btnOvTunnelManage').onclick = () => switchTab('settings');
+
+  const copyPubUrl = () => {
+    const u = lastTunnelStatus?.public_url;
+    if (u) copyText(u, tr('tun_toast_copied_url'));
+  };
+  const copyPubV1 = () => {
+    const u = lastTunnelStatus?.public_url;
+    if (u) copyText(u.replace(/\/+$/, '') + '/v1', tr('tun_toast_copied_v1'));
+  };
+  const copyPubAnth = () => {
+    const u = lastTunnelStatus?.public_url;
+    if (u) copyText(u.replace(/\/+$/, ''), tr('tun_toast_copied_anth'));
+  };
+  if ($('btnTunCopyUrl')) $('btnTunCopyUrl').onclick = copyPubUrl;
+  if ($('btnTunCopyV1')) $('btnTunCopyV1').onclick = copyPubV1;
+  if ($('btnTunCopyAnth')) $('btnTunCopyAnth').onclick = copyPubAnth;
+  if ($('btnOvCopyTunUrl')) $('btnOvCopyTunUrl').onclick = copyPubUrl;
+  if ($('btnOvCopyTunV1')) $('btnOvCopyTunV1').onclick = copyPubV1;
+
+  if ($('btnTunnelStart')) {
+    $('btnTunnelStart').onclick = async () => {
+      const btn = $('btnTunnelStart');
+      btn.disabled = true;
+      try {
+        const mode = $('setTunnelMode') ? $('setTunnelMode').value : 'quick';
+        const token = $('setTunnelToken') ? $('setTunnelToken').value.trim() : '';
+        const allowAdmin = $('setTunnelAllowAdmin') ? $('setTunnelAllowAdmin').checked : false;
+        const st = await api('/api/admin/tunnel/start', {
+          method: 'POST',
+          body: JSON.stringify({ mode, token, allow_admin: allowAdmin }),
+        });
+        if ($('setTunnelToken')) $('setTunnelToken').value = '';
+        renderTunnelStatus(st);
+        showToast(tr('tun_toast_started'));
+      } catch (err) {
+        showToast(tr('tun_toast_start_fail', { msg: err.message }));
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  if ($('btnTunnelStop')) {
+    $('btnTunnelStop').onclick = async () => {
+      const btn = $('btnTunnelStop');
+      btn.disabled = true;
+      try {
+        const st = await api('/api/admin/tunnel/stop', { method: 'POST' });
+        renderTunnelStatus(st);
+        showToast(tr('tun_toast_stopped'));
+      } catch (err) {
+        showToast(tr('tun_toast_stop_fail', { msg: err.message }));
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  if ($('btnTunnelRegen')) {
+    $('btnTunnelRegen').onclick = async () => {
+      const btn = $('btnTunnelRegen');
+      btn.disabled = true;
+      try {
+        const st = await api('/api/admin/tunnel/regenerate', { method: 'POST' });
+        renderTunnelStatus(st);
+        showToast(tr('tun_toast_regen'));
+      } catch (err) {
+        showToast(tr('tun_toast_start_fail', { msg: err.message }));
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  if ($('btnTunnelSaveConfig')) {
+    $('btnTunnelSaveConfig').onclick = async () => {
+      const btn = $('btnTunnelSaveConfig');
+      btn.disabled = true;
+      try {
+        const mode = $('setTunnelMode') ? $('setTunnelMode').value : 'quick';
+        const token = $('setTunnelToken') ? $('setTunnelToken').value.trim() : '';
+        const allowAdmin = $('setTunnelAllowAdmin') ? $('setTunnelAllowAdmin').checked : false;
+        const payload = { mode, allow_admin: allowAdmin };
+        if (token) payload.token = token;
+        const st = await api('/api/admin/tunnel/config', {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+        if ($('setTunnelToken')) $('setTunnelToken').value = '';
+        renderTunnelStatus(st);
+        showToast(tr('tun_toast_cfg_saved'));
+      } catch (err) {
+        showToast(tr('tun_toast_cfg_fail', { msg: err.message }));
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  if ($('btnTunnelClearToken')) {
+    $('btnTunnelClearToken').onclick = async () => {
+      try {
+        const st = await api('/api/admin/tunnel/config', {
+          method: 'PATCH',
+          body: JSON.stringify({ clear_token: true }),
+        });
+        if ($('setTunnelToken')) $('setTunnelToken').value = '';
+        renderTunnelStatus(st);
+        showToast(tr('tun_toast_tok_cleared'));
+      } catch (err) {
+        showToast(tr('tun_toast_cfg_fail', { msg: err.message }));
+      }
+    };
+  }
 
   // 手动粘贴回调完成 Google 账号授权
   async function startOAuthFlow(targetAccountId = '') {

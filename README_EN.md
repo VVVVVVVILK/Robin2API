@@ -7,7 +7,7 @@
 > **⚠️ Important Compliance Notice**: This project is strictly for personal learning and technical research. Commercial resale, API reselling, paid deployment services, paid account boosting/top-ups, public or paid shared pools, or any use violating upstream Terms of Service or applicable laws is strictly prohibited. By downloading, compiling, or using this project, you agree to the [Disclaimer](#disclaimer) below.
 
 - **Author**: `VILK`
-- **Version**: `v1.3.0`
+- **Version**: `v1.4.0`
 - **License**: [MIT License](LICENSE) (Copyright © 2026 VILK)
 - **Stack**: Go 1.24+ standard library only (zero third-party runtime dependencies, `CGO_ENABLED=0`, Web Console embedded via `go:embed`)
 
@@ -29,6 +29,11 @@
 - **Three-Tier Outbound Proxy & Health Checks**
   - When manual outbound proxy is empty in Web Settings, automatically resolves in priority order: **Manual Proxy > Environment (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`) > Windows System Proxy auto-follow > Direct**, with automatic credential redaction in logs.
   - Built-in `/healthz` (with `?strict=1` readiness checks) and `robin2api healthcheck` CLI subcommand.
+- **Built-in Zero-Dependency Cloudflare Tunnel (New in v1.4.0)**
+  - Pure Go HTTP/2 + Cap'n Proto implementation with zero external dependencies and no `cloudflared` binary required — works identically across Windows, Linux, macOS, and Android, and automatically routes through the gateway's outbound proxy.
+  - **Quick Tunnel**: No Cloudflare account needed; one-click start in Settings provisions a temporary `https://*.trycloudflare.com` URL with real-time zero-buffered SSE streaming and one-click domain regeneration.
+  - **Named Tunnel**: Paste a raw Base64 token (`eyJ...`) or full `cloudflared service install <token>` command for a persistent custom domain; tokens are redacted in logs, APIs, and UI.
+  - **Secure by Default**: Requires at least one active API Key before enabling; public tunnel traffic is restricted to `/v1/*`, `/mcp`, and `/healthz` by default (Admin UI & APIs return `403`), with an opt-in override for advanced users.
 - **Embedded Bilingual Web Console & Android App**
   - Default Simplified Chinese with one-click **Chinese / English** switching on both the login page and console navbar (`localStorage` persisted); includes three built-in themes: **Paper Light (default)**, **Cyber Dark**, and **Warm Retro**.
   - Covers six modules: **Overview** (with zero-dependency SVG Token Usage Statistics), **Accounts**, **Models**, **API Keys**, **Logs**, and **Settings**, plus in-app GitHub Release update notifications and full mobile / Android APK responsiveness.
@@ -43,7 +48,7 @@ Extract the release archive for your platform and run:
 
 - **Windows**: Double-click `start.bat` (auto-builds or starts) or run `robin2api.exe` directly
 - **Linux / macOS**: Run `chmod +x robin2api && ./robin2api`
-- **Android**: Install `Robin2API-v1.3.0-android-arm64.apk`, start the foreground service, and point your mobile AI client to `http://127.0.0.1:8787/v1`
+- **Android**: Install `Robin2API-v1.4.0-android-arm64.apk`, start the foreground service, and point your mobile AI client to `http://127.0.0.1:8787/v1`
 
 By default, the gateway listens on `http://127.0.0.1:8787`. Open the Web Console in your browser to set an admin password on first launch.
 

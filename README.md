@@ -7,7 +7,7 @@
 > **⚠️ 重要合规提示**：本项目仅限个人学习与技术研究使用，严禁用于任何商业售卖、API 转售、有偿代搭、代充代刷、公开/收费共享池或任何违反上游平台服务条款与法律法规的用途。下载、编译或使用本项目即表示您已阅读并同意文末[免责声明](#免责声明)。
 
 - **作者**：`VILK`
-- **版本**：`v1.3.0`
+- **版本**：`v1.4.0`
 - **许可证**：[MIT License](LICENSE)（Copyright © 2026 VILK）
 - **技术栈**：Go 1.24+ 纯标准库（零第三方运行时依赖，不启用 CGO，单页控制台使用 `go:embed` 内嵌）
 
@@ -29,6 +29,11 @@
 - **三级动态出站代理与运维自检**
   - 当网页「系统设置」出站代理留空时，按优先级自动选择：**手动代理 > 系统环境变量（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`）> Windows 系统代理自动跟随 > 直连**，并在日志中自动脱敏代理凭据。
   - 提供 `/healthz`（支持 `?strict=1` 严格探活）与 `robin2api healthcheck` 命令行健康检查子命令。
+- **内置纯 Go 零依赖 Cloudflare Tunnel 公网穿透（v1.4.0 新增）**
+  - 无需安装或下载 `cloudflared`，电脑、服务器、Android 四端通用，且自动复用网关出站代理配置（国内环境也能稳定接入 Cloudflare 边缘节点）。
+  - **临时域名（Quick Tunnel）**：免 Cloudflare 账号，控制台一键开启即可获得临时公网 HTTPS 地址（`https://*.trycloudflare.com`），支持随时一键换新域名与 SSE 零缓冲流式输出。
+  - **自备域名（Named Tunnel）**：支持粘贴裸 Base64 Token（`eyJ...`）或完整 `cloudflared service install <token>` 命令接入固定域名，令牌持久化自动脱敏。
+  - **默认安全边界**：开启前强制要求已创建至少 1 把未吊销 API Key；公网隧道默认仅放行 `/v1/*`、`/mcp` 与 `/healthz`，自动屏蔽 Web 管理台（返回 `403`），高级用户可按需显式开启管理台公网访问。
 - **内嵌单页中英双语 Web 管理台 & Android 版**
   - 默认简体中文，支持登录页与控制台一键切换 **中文 / English**（`localStorage` 持久化）；提供「暖纸浅色（默认）」「暗夜赛博」「奶油复古」三套主题。
   - 覆盖「系统概览（含原生 SVG Token 消耗统计看板）」「账号管理」「模型列表」「API 密钥」「运行日志」「系统设置」六大模块，内置软件内 GitHub Release 自动更新提醒，并完整适配手机窄屏与 Android 签名 APK。
@@ -43,7 +48,7 @@
 
 - **Windows**：双击 `start.bat`（自动编译或启动）或直接运行 `robin2api.exe`
 - **Linux / macOS**：执行 `chmod +x robin2api && ./robin2api`
-- **Android**：安装 `Robin2API-v1.3.0-android-arm64.apk`，启动本地前台服务即可在内置控制台或手机端 AI 客户端中访问 `http://127.0.0.1:8787/v1`
+- **Android**：安装 `Robin2API-v1.4.0-android-arm64.apk`，启动本地前台服务即可在内置控制台或手机端 AI 客户端中访问 `http://127.0.0.1:8787/v1`
 
 默认监听 `http://127.0.0.1:8787`，首次打开网页管理台按引导设置管理员密码后即可使用。
 
